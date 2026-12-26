@@ -38,6 +38,7 @@ const HALF_MIN: f32 = 64.0;
 const HALF_SHAPE: u32 = 6;
 
 /// Device and queue, shared by all windows.
+#[derive(Clone)]
 pub struct Gpu {
     // Kept for as long as the device and its surfaces live.
     #[allow(dead_code)]
@@ -974,7 +975,8 @@ impl Renderer {
             })
         };
         use wgpu::PrimitiveTopology::{TriangleList, TriangleStrip};
-        let shape_pipe = pipe(
+        let glass_pl = pipe_layout(&[Some(&glass_layout), Some(&backdrop_layout)]);
+        let shape = || pipe(
             "shape",
             &pipe_layout(&[Some(&shape_layout), Some(&atlas_layout), Some(&image_layout)]),
             &shape_mod,
@@ -984,8 +986,7 @@ impl Renderer {
             Some(premultiplied),
             &[],
         );
-        let glass_pl = pipe_layout(&[Some(&glass_layout), Some(&backdrop_layout)]);
-        let glass_pipe = pipe(
+        let glass = || pipe(
             "glass",
             &glass_pl,
             &glass_mod,
@@ -995,7 +996,7 @@ impl Renderer {
             Some(premultiplied),
             &[],
         );
-        let half_pipe = pipe(
+        let half = || pipe(
             "glass half",
             &glass_pl,
             &glass_mod,
@@ -1005,19 +1006,40 @@ impl Renderer {
             None,
             &[],
         );
-        let blur_pl = pipe_layout(&[Some(&blur_layout)]);
-        let blur_pipe =
-            pipe("blur", &blur_pl, &blur_mod, ("vs", "fs"), TriangleList, SCENE_FORMAT, None, &[]);
-        let present_pipe =
-            pipe("present", &blur_pl, &blur_mod, ("vs", "present"), TriangleList, output, None, &[]);
-        let stats_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("stats"),
-            layout: Some(&pipe_layout(&[Some(&stats_layout)])),
-            module: &stats_mod,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let remaining = || {
+            let blur_pl = pipe_layout(&[Some(&blur_layout)]);
+            let blur_pipe =
+                pipe("blur", &blur_pl, &blur_mod, ("vs", "fs"), TriangleList, SCENE_FORMAT, None, &[]);
+            let present_pipe =
+                pipe("present", &blur_pl, &blur_mod, ("vs", "present"), TriangleList, output, None, &[]);
+            let stats_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("stats"),
+                layout: Some(&pipe_layout(&[Some(&stats_layout)])),
+                module: &stats_mod,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (blur_pipe, present_pipe, stats_pipe)
+        };
+        // DX12 compiles these independent shaders synchronously. Limit startup
+        // concurrency and keep the serial path for small machines.
+        #[cfg(windows)]
+        let (shape_pipe, glass_pipe, half_pipe, rest) =
+            if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+                std::thread::scope(|scope| {
+                    let s = scope.spawn(shape);
+                    let g = scope.spawn(glass);
+                    let h = scope.spawn(half);
+                    let rest = remaining();
+                    (s.join().unwrap(), g.join().unwrap(), h.join().unwrap(), rest)
+                })
+            } else {
+                (shape(), glass(), half(), remaining())
+            };
+        #[cfg(not(windows))]
+        let (shape_pipe, glass_pipe, half_pipe, rest) = (shape(), glass(), half(), remaining());
+        let (blur_pipe, present_pipe, stats_pipe) = rest;
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear"),
@@ -1187,13 +1209,16 @@ impl Renderer {
 
     pub(crate) fn upload_image(&mut self, u: crate::context::ImageUpload) {
         let Some(data) = u.nv12 else {
-            let id = self.add_image(u.w, u.h, &u.rgba);
-            debug_assert_eq!(id, u.id);
+            // Surviving startup images may have gaps in their IDs.
+            let next = self.next_image;
+            self.next_image = u.id.0;
+            self.add_image(u.w, u.h, &u.rgba);
+            self.next_image = self.next_image.max(next);
             return;
         };
         let (w,h) = (u.w,u.h);
         let id = u.id.0;
-        if id == self.next_image { self.next_image += 1; }
+        self.next_image = self.next_image.max(id + 1);
         if !self.images.get(&id).is_some_and(|(t,_)| t.width() == w && t.height() == h) {
             let t = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("NV12 video"),

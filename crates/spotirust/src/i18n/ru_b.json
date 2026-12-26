@@ -1,4 +1,9 @@
 {
+ "Windows now links the player to its Start menu shortcut so it can identify SpotiRust in the media controls.": "Windows связывает плеер с ярлыком в меню «Пуск», чтобы в панели воспроизведения отображалось название SpotiRust.",
+ "Lyrics now favor sources that agree on timing, even when a less accurate source has more word timestamps.": "При выборе текста совпадение времени строк у разных источников теперь важнее количества слов с разметкой.",
+ "The window opens while graphics load. A short tour introduces themes, lyrics and AutoMix on first launch.": "Окно открывается, пока загружается графика. При первом запуске вас ждёт знакомство с темами, текстами песен и AutoMix.",
+ "Switch between Glass and the classic look whenever you like in Settings.": "В настройках можно в любой момент выбрать стеклянную или классическую тему.",
+ "Blend the end of one song into the next. Preview the transition in Playback settings.": "Смешивайте конец одной песни с началом следующей. Прослушать переход можно в настройках воспроизведения.",
  "You can now go back to a previous version on Windows. We back up your settings first and pause automatic updates.": "В Windows можно вернуться к предыдущей версии. Сначала мы сохраним копию настроек и приостановим автоматические обновления.",
  "Lyrics now account for audio buffering and compare timestamps across sources to catch songs that are out of sync. Manual offsets take priority.": "Для синхронизации текста учитывается задержка аудиобуфера и сравниваются метки времени из разных источников. Ручная поправка имеет приоритет.",
  "Windows media controls now show SpotiRust and the current cover art. Settings tabs are more compact and the background blurs behind these notes.": "На панели управления воспроизведением Windows теперь видны SpotiRust и обложка трека. Вкладки настроек стали компактнее, а фон за этим окном размыт.",

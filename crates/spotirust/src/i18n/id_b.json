@@ -1,4 +1,9 @@
 {
+ "Windows now links the player to its Start menu shortcut so it can identify SpotiRust in the media controls.": "Windows kini menghubungkan pemutar dengan pintasan di menu Mulai agar SpotiRust dikenali di kontrol media.",
+ "Lyrics now favor sources that agree on timing, even when a less accurate source has more word timestamps.": "Lirik kini dipilih berdasarkan kecocokan waktu antar sumber, meski sumber lain punya lebih banyak penanda waktu per kata.",
+ "The window opens while graphics load. A short tour introduces themes, lyrics and AutoMix on first launch.": "Jendela langsung terbuka saat grafis dimuat. Saat pertama kali membuka aplikasi, kamu akan diajak mengenal tema, lirik, dan AutoMix.",
+ "Switch between Glass and the classic look whenever you like in Settings.": "Kamu bisa beralih antara tampilan kaca dan klasik kapan saja di Pengaturan.",
+ "Blend the end of one song into the next. Preview the transition in Playback settings.": "Padukan akhir lagu dengan awal lagu berikutnya. Dengarkan pratinjau transisinya di pengaturan pemutaran.",
  "You can now go back to a previous version on Windows. We back up your settings first and pause automatic updates.": "Di Windows, kamu kini bisa kembali ke versi sebelumnya. Kami akan mencadangkan pengaturanmu dan menjeda pembaruan otomatis terlebih dahulu.",
  "Lyrics now account for audio buffering and compare timestamps across sources to catch songs that are out of sync. Manual offsets take priority.": "Sinkronisasi lirik kini memperhitungkan jeda audio dan membandingkan penanda waktu dari beberapa sumber. Penyesuaian manual tetap diutamakan.",
  "Windows media controls now show SpotiRust and the current cover art. Settings tabs are more compact and the background blurs behind these notes.": "Kontrol media Windows kini menampilkan SpotiRust dan sampul lagu yang diputar. Tab pengaturan lebih ringkas dan latar di balik catatan ini diburamkan.",

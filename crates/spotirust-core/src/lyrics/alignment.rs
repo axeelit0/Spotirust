@@ -49,6 +49,77 @@ fn delta(pairs: &[(i64, i64)]) -> Option<i64> {
     Some(median)
 }
 
+// Ask for a tie-break only if enough shared lines disagree. A single intro,
+// repeated hook or punctuation change should not trigger another lookup.
+pub(super) fn needs_tiebreak(candidates: &[(u8, Lyrics)]) -> bool {
+    let mut timed = candidates.iter().filter(|(_, l)| l.sync_type != "UNSYNCED");
+    let (Some((_, a)), Some((_, b)), None) = (timed.next(), timed.next(), timed.next()) else {
+        return false;
+    };
+    let right = anchors(b);
+    let mut shared = 0;
+    let mut off = 0;
+    for (key, start) in anchors(a) {
+        if let (Some(t), Some(Some(other))) = (start, right.get(&key)) {
+            shared += 1;
+            if t.abs_diff(*other) >= 180 {
+                off += 1;
+            }
+        }
+    }
+    shared >= 6 && off * 2 >= shared
+}
+
+// Rank the actual recording before falling back to the density of word marks.
+// One detailed but shifted transcript must not beat two independent clocks.
+pub(super) fn preferred(candidates: &[(u8, Lyrics)]) -> Option<usize> {
+    if candidates.len() < 2 {
+        return (!candidates.is_empty()).then_some(0);
+    }
+    let maps: Vec<_> = candidates.iter().map(|(_, l)| anchors(l)).collect();
+    let mut support = vec![0u8; candidates.len()];
+    let mut short = vec![false; candidates.len()];
+    for (i, left) in maps.iter().enumerate() {
+        for (j, right) in maps.iter().enumerate().skip(i + 1) {
+            let mut pairs: Vec<_> = left
+                .iter()
+                .filter_map(|(key, start)| {
+                    let at = (*start)?;
+                    Some((at, at - (*right.get(key)?)?))
+                })
+                .collect();
+            if pairs.len() < 6 {
+                continue;
+            }
+            // Compare completeness only on matching texts. An instrumental
+            // intro or a sparse vocal arrangement isn't a missing passage.
+            if pairs.len() * 4 >= left.len().min(right.len()) * 3 {
+                short[i] |= left.len() * 2 < right.len();
+                short[j] |= right.len() * 2 < left.len();
+            }
+            pairs.sort_unstable();
+            let Some(diff) = delta(&pairs) else { continue };
+            let identical = pairs.iter().filter(|p| p.1.abs() <= 10).count();
+            if diff.abs() <= 140 && identical * 5 < pairs.len() * 4 {
+                support[i] += 1;
+                support[j] += 1;
+            }
+        }
+    }
+    let mut best = 0;
+    let score = |i: usize| {
+        let (quality, _) = &candidates[i];
+        let trusted = candidates.len() >= 3 && support[i] > 0;
+        i32::from(*quality) + if trusted { 48 } else { 0 } - if short[i] { 56 } else { 0 }
+    };
+    for i in 1..candidates.len() {
+        if score(i) > score(best) {
+            best = i;
+        }
+    }
+    Some(best)
+}
+
 pub(super) fn estimate(target: &Lyrics, others: &[Lyrics]) -> i64 {
     if others.len() < 2 {
         return 0;
@@ -113,6 +184,38 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn only_a_real_timing_disagreement_needs_a_third_clock() {
+        assert!(needs_tiebreak(&[(100, lines(0, 0)), (91, lines(-1000, 0))]));
+        assert!(!needs_tiebreak(&[(100, lines(0, 0)), (60, lines(80, 0))]));
+        assert!(!needs_tiebreak(&[
+            (100, lines(0, 0)),
+            (60, lines(950, 0)),
+            (60, lines(990, 0))
+        ]));
+    }
+
+    #[test]
+    fn consensus_rejects_shift_drift_and_previews_but_keeps_good_word_marks() {
+        for outlier in [lines(-2000, 0), lines(-250, 0), lines(0, 90)] {
+            assert_eq!(
+                preferred(&[(100, outlier), (56, lines(20, 0)), (60, lines(-20, 0))]),
+                Some(2)
+            );
+        }
+        let mut partial = lines(0, 0);
+        partial.lines.truncate(6);
+        assert_eq!(preferred(&[(100, partial), (60, lines(0, 0))]), Some(1));
+        assert_eq!(
+            preferred(&[(100, lines(0, 0)), (56, lines(20, 0)), (60, lines(-20, 0))]),
+            Some(0)
+        );
+        assert_eq!(
+            preferred(&[(100, lines(0, 0)), (56, lines(900, 0)), (60, lines(900, 0))]),
+            Some(0)
+        );
+    }
+
     #[test]
     fn corrects_both_directions_but_not_drift_or_disagreement() {
         let base = lines(0, 0);

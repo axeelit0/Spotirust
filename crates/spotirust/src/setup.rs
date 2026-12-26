@@ -7,7 +7,7 @@ use updater::{update_primary, update_secondary, CURRENT_VERSION};
 mod drives;
 mod install;
 pub(crate) use install::{downloads_dir, same_target};
-pub(crate) use install::media_identity;
+pub(crate) use install::{identify_window, media_identity};
 
 pub fn startup() -> Option<Result<(), String>> {
     let exe = std::env::current_exe().ok()?;
@@ -24,6 +24,10 @@ pub fn startup() -> Option<Result<(), String>> {
         return None;
     }
     let existing = install::registered();
+    // Explicit, first-time per-user setup only.
+    if arg.as_deref() == Some("--install-user".as_ref()) && existing.is_none() {
+        return Some(install::install_new_user(&exe));
+    }
     if remove && !install::installed(&exe) {
         return Some(Err(tr("Spotirust is not installed here.").into()));
     }

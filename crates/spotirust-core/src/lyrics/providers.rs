@@ -352,31 +352,28 @@ fn score(source: Source, l: &mut Lyrics, duration: u64) -> Option<u8> {
 
 #[derive(Default)]
 struct Candidates {
-    best: Option<(u8, Lyrics)>,
+    ranked: Vec<(u8, Lyrics)>,
     complete: bool,
-    others: Vec<Lyrics>,
 }
 impl Candidates {
     fn add(&mut self, source: Source, candidate: Option<Lyrics>, duration: u64) {
         if let Some(mut lyrics) = candidate {
             if let Some(rank) = score(source, &mut lyrics, duration) {
-                if self.best.as_ref().is_none_or(|(best, _)| rank > *best) {
-                    let Some((_, previous)) = self.best.replace((rank, lyrics)) else { return };
-                    lyrics = previous;
-                }
-                self.others.push(lyrics);
+                self.ranked.push((rank, lyrics));
             }
         }
     }
     fn good(&self) -> bool {
-        self.best.as_ref().is_some_and(|(score, l)| *score >= GOOD &&
+        self.ranked.iter().any(|(score, l)| *score >= GOOD &&
             (!self.complete || !l.lines.iter().any(|r| masked_word(&r.words))))
     }
-    fn finish(self) -> Option<Lyrics> {
-        let (_, mut lyrics) = self.best?;
-        lyrics.correction_ms = alignment::estimate(&lyrics, &self.others);
+    fn finish(mut self) -> Option<Lyrics> {
+        let index = alignment::preferred(&self.ranked)?;
+        let (_, mut lyrics) = self.ranked.remove(index);
+        let others: Vec<_> = self.ranked.into_iter().map(|(_, l)| l).collect();
+        lyrics.correction_ms = alignment::estimate(&lyrics, &others);
         if self.complete && lyrics.lines.iter().any(|l| masked_word(&l.words)) {
-            let sources: Vec<Vec<String>> = self.others.into_iter()
+            let sources: Vec<Vec<String>> = others.into_iter()
                 .map(|other| other.lines.into_iter().map(|line| line.words).collect()).collect();
             for line in &mut lyrics.lines {
                 if masked_word(&line.words) { complete_line(line, &sources); }
@@ -484,7 +481,9 @@ pub async fn load_selected(
             incomplete |= matches!(candidate, Err(Miss::Failed));
             best.add(source, candidate.ok(), t.duration_ms);
         }
-        if !best.good() && best.others.len() < 2 {
+        if (!best.good() && best.ranked.len() < 3)
+            || (provider == Provider::Auto && alignment::needs_tiebreak(&best.ranked))
+        {
             let candidate = lookup(Qq).await;
             incomplete |= matches!(candidate, Err(Miss::Failed));
             best.add(Qq, candidate.ok(), t.duration_ms);
@@ -583,7 +582,7 @@ mod tests {
         let l = decode(Source::Better, &json!({"ttml":"<tt><p begin='1s' end='4s'><span begin='1s'>Luna</span> <span begin='2s'>azul</span></p></tt>"}), &t).unwrap();
         best.add(Source::Better, Some(l), 90000);
         assert!(best.good());
-        let mut bad = best.best.unwrap().1;
+        let mut bad = best.finish().unwrap();
         bad.lines[0].syllables[0].start = 999;
         assert!(score(Source::Better, &mut bad, 90000).unwrap() < GOOD);
         assert!(bad.lines[0].syllables.is_empty());

@@ -940,6 +940,7 @@ impl Media {
         Self::attach(HWND(handle.hwnd.get() as _), player).ok()
     }
     fn attach(hwnd: HWND, player: &Player) -> Result<Self> {
+        crate::setup::identify_window(hwnd);
         let api = factory::<Controls, ISystemMediaTransportControlsInterop>()?;
         // The winit host owns this HWND for the entire media session.
         let controls: Controls = unsafe { api.GetForWindow(hwnd)? };

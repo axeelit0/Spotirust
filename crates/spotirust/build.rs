@@ -89,8 +89,9 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_language(0x0409);
     res.set_icon(icon.to_str().expect("icon path"));
-    res.set("ProductName", "Spotirust");
-    res.set("FileDescription", "Spotirust");
+    res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
+    res.set("ProductName", "SpotiRust");
+    res.set("FileDescription", "SpotiRust");
     res.set("OriginalFilename", "Spotirust.exe");
     res.set("InternalName", "Spotirust");
     res.set("CompanyName", "Spotirust");

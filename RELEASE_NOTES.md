@@ -1,3 +1,11 @@
+# Spotirust 0.2.11-hotfix
+
+## What’s new
+
+- Windows now links the player to its Start menu shortcut so it can identify SpotiRust in the media controls.
+- Lyrics now favor sources that agree on timing, even when a less accurate source has more word timestamps.
+- The window opens while graphics load. A short tour introduces themes, lyrics and AutoMix on first launch.
+
 # Spotirust 0.2.11
 
 ## What’s new

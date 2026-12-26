@@ -2,7 +2,7 @@
 use super::*;
 
 /// A version in a few strokes.
-fn preview(ui: &mut Ui, a: Rect, skin: Skin) {
+pub(crate) fn preview(ui: &mut Ui, a: Rect, skin: Skin) {
     let k = a.width() / 100.;
     let at = |x: f32, y: f32, w: f32, h: f32| sub(a, x * k, y * k, w * k, h * k);
     let line = Color::white(0.32);

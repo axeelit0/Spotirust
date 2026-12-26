@@ -258,6 +258,7 @@ struct Live {
     config: wgpu::SurfaceConfiguration,
     renderer: Option<Renderer>,
     raster: Option<crate::raster::Raster>,
+    preparing: Option<std::sync::mpsc::Receiver<Renderer>>,
     /// Radius of the window corners in points, 0 for a surface without alpha.
     corner: f32,
     cursor: Cursor,
@@ -527,12 +528,30 @@ impl<A: App> Host<A> {
             if o.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
         config.desired_maximum_frame_latency = 1;
         let corner = round_corners(&window, &caps, &mut config, self.app.corner_radius());
-        if !cpu { surface.configure(&gpu.device, &config); }
-        let renderer = (!cpu).then(|| Renderer::new(&gpu, format));
-        let raster = cpu.then(crate::raster::Raster::default);
+        // On Windows, show the interactive software UI while DX12 compiles
+        // its pipelines. Only the UI thread touches the window and surface.
+        #[cfg(windows)]
+        let preparing = (!cpu).then(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let gpu = gpu.clone();
+            let wake = self.ctx.waker();
+            std::thread::spawn(move || {
+                if tx.send(Renderer::new(&gpu, format)).is_ok() {
+                    if let Some(w) = wake { w.wake(); }
+                }
+            });
+            rx
+        });
+        #[cfg(not(windows))]
+        let preparing = None;
+        let software = cpu || preparing.is_some();
+        self.ctx.paint.software = software;
+        if !software { surface.configure(&gpu.device, &config); }
+        let renderer = (!software).then(|| Renderer::new(&gpu, format));
+        let raster = software.then(crate::raster::Raster::default);
         log::info!("rendering on {}", gpu.describe());
         self.ctx.graphics = format!("{}, {:?}, {:?}, driver {} {}", info.name, info.device_type, info.backend, info.driver, info.driver_info).trim_end().trim_end_matches(", driver").into();
-        Ok(Live { window, gpu, surface, config, renderer, raster, corner, cursor: Cursor::Default, access, ime: None })
+        Ok(Live { window, gpu, surface, config, renderer, raster, preparing, corner, cursor: Cursor::Default, access, ime: None })
     }
 
     fn hide(&mut self, el: &ActiveEventLoop) {
@@ -573,7 +592,7 @@ impl<A: App> Host<A> {
                 p.config.width = 0;
                 self.app.host_window(window.clone());
                 let Parked { gpu, config, renderer } = p;
-                self.live = Some(Live { window, gpu, surface, config, renderer, raster: None, corner, cursor: Cursor::Default, access, ime: None });
+                self.live = Some(Live { window, gpu, surface, config, renderer, raster: None, preparing: None, corner, cursor: Cursor::Default, access, ime: None });
             }
             Err(e) => {
                 log::error!("the window stays hidden: {e}");
@@ -592,6 +611,19 @@ impl<A: App> Host<A> {
             live.config.width = width;
             live.config.height = height;
             if live.raster.is_none() { live.surface.configure(&live.gpu.device, &live.config); }
+        }
+        if let Some(rx) = &live.preparing {
+            match rx.try_recv() {
+                Ok(renderer) => {
+                    live.surface.configure(&live.gpu.device, &live.config);
+                    if let Some(raster) = live.raster.take() { raster.handoff(&mut self.ctx); }
+                    live.renderer = Some(renderer);
+                    live.preparing = None;
+                    self.ctx.paint.software = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => live.preparing = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+            }
         }
         let now = Instant::now();
         let mut interval = 0.0;

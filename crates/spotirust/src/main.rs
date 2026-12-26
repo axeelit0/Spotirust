@@ -540,9 +540,6 @@ impl App for Spotirust {
         self.css.poll();
         css::apply_to_context(ctx, ACCENT);
         self.glow = Some(glow(ctx));
-        if !signed_out().exists() {
-            self.connect(false)
-        }
     }
     fn update(&mut self, ctx: &mut Context, info: &FrameInfo) {
         ctx.request_repaint_after(Duration::from_millis(400));
@@ -735,7 +732,7 @@ fn run_app() -> Result<(), String> {
     let stored = std::fs::read(user_data::data_dir().join("interface.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<model::Extras>(&b).ok());
-    let app = Spotirust {
+    let mut app = Spotirust {
         #[cfg(windows)]
         start_minimized: startup == autostart::Mode::Minimized,
         window: None,
@@ -755,6 +752,10 @@ fn run_app() -> Result<(), String> {
         stored_skin: stored.as_ref().and_then(|e| e.skin),
         mini: mini::MiniWindow::default(),
     };
+    // Let session restoration overlap font discovery and graphics initialization.
+    if !signed_out().exists() {
+        app.connect(false);
+    }
     let result = run(
         Options {
             #[cfg(windows)]

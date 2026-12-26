@@ -1,4 +1,9 @@
 {
+ "Windows now links the player to its Start menu shortcut so it can identify SpotiRust in the media controls.": "Windows collega il lettore al collegamento nel menu Start per identificare SpotiRust nei controlli multimediali.",
+ "Lyrics now favor sources that agree on timing, even when a less accurate source has more word timestamps.": "Per i testi diamo priorità alle fonti che concordano sui tempi, anche se un’altra offre più riferimenti parola per parola.",
+ "The window opens while graphics load. A short tour introduces themes, lyrics and AutoMix on first launch.": "La finestra si apre mentre si carica la grafica. Al primo avvio, una breve guida presenta i temi, i testi e AutoMix.",
+ "Switch between Glass and the classic look whenever you like in Settings.": "Nelle impostazioni puoi passare in qualsiasi momento dallo stile vetro a quello classico.",
+ "Blend the end of one song into the next. Preview the transition in Playback settings.": "Sfuma la fine di un brano nell’inizio del successivo. Ascolta l’anteprima nelle impostazioni di riproduzione.",
  "You can now go back to a previous version on Windows. We back up your settings first and pause automatic updates.": "Su Windows puoi tornare a una versione precedente. Prima salviamo una copia delle impostazioni e sospendiamo gli aggiornamenti automatici.",
  "Lyrics now account for audio buffering and compare timestamps across sources to catch songs that are out of sync. Manual offsets take priority.": "La sincronizzazione dei testi tiene conto del ritardo del buffer audio e confronta i tempi di più fonti. Le regolazioni manuali hanno la precedenza.",
  "Windows media controls now show SpotiRust and the current cover art. Settings tabs are more compact and the background blurs behind these notes.": "I controlli multimediali di Windows ora mostrano SpotiRust e la copertina del brano. Le schede delle impostazioni sono più compatte e lo sfondo dietro queste note è sfocato.",

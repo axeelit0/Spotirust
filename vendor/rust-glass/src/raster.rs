@@ -22,6 +22,24 @@ pub(crate) struct Raster {
     frame: Vec<u8>,
 }
 impl Raster {
+    /// Move the live textures to a newly built GPU renderer. Keep the existing
+    /// glyph positions and image IDs so widgets can continue using their caches.
+    pub(crate) fn handoff(self, ctx: &mut Context) {
+        for (id, t) in self.images {
+            ctx.uploads.push(crate::context::ImageUpload {
+                id: crate::paint::ImageId(id), w: t.w as u32, h: t.h as u32,
+                rgba: t.data, nv12: None,
+            });
+        }
+        for (color, t) in [(false, self.glyph), (true, self.sprite)] {
+            if t.w > 0 {
+                ctx.text.uploads.push(crate::text::AtlasUpload {
+                    color, x: 0, y: 0, w: t.w as u32, h: t.h as u32, data: t.data,
+                });
+            }
+        }
+    }
+
     pub fn upload(&mut self, ctx: &mut Context) {
         for u in ctx.uploads.drain(..) {
             self.images.insert(

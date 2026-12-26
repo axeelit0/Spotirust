@@ -15,11 +15,24 @@ use windows_registry::{Transaction, CURRENT_USER};
 use windows::Win32::{
     Storage::EnhancedStorage::PKEY_AppUserModel_ID,
     System::Com::StructuredStorage::PROPVARIANT,
-    UI::Shell::PropertiesSystem::IPropertyStore,
+    UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
 };
 
 const APP_ID: &str = "Axeelit0.SpotiRust.Desktop";
 const PORTABLE_ID: &str = "Axeelit0.SpotiRust.Portable";
+static PROCESS_ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// SMTC resolves the source through the window and its matching Start entry.
+pub(crate) fn identify_window(hwnd: windows::Win32::Foundation::HWND) {
+    let Some(&id) = PROCESS_ID.get() else { return };
+    unsafe {
+        if let Ok(props) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
+            if props.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id)).is_ok() {
+                let _ = props.Commit();
+            }
+        }
+    }
+}
 
 /// Register before creating the first HWND. Keep media controls available even if
 /// the shell or the current user's registry is temporarily unavailable.
@@ -27,6 +40,7 @@ pub(crate) fn media_identity() {
     let Ok(exe) = std::env::current_exe() else { return };
     let installed = installed(&exe);
     let id = if installed { APP_ID } else { PORTABLE_ID };
+    let _ = PROCESS_ID.set(id);
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(id)) };
     if let Ok(key) = CURRENT_USER.create(format!(r"Software\Classes\AppUserModelId\{id}")) {
         let icon = exe.to_string_lossy();
@@ -36,13 +50,18 @@ pub(crate) fn media_identity() {
             }
         }
     }
-    if installed {
+    // Shell links can be slow on redirected desktops. Repair only links
+    // targeting this copy and never take over another installation.
+    std::thread::spawn(move || {
         if let (Ok(_apt), Ok(locations)) = (apartment(), Locations::user(true)) {
-            for path in std::iter::once(&locations.menu).chain(locations.desktop.iter()) {
-                if path.is_file() { let _ = shortcut(path, &exe, true); }
+            if installed || locations.menu.is_file() {
+                let _ = shortcut_with_id(&locations.menu, &exe, true, id);
+            }
+            if let Some(path) = locations.desktop.filter(|p| p.is_file()) {
+                let _ = shortcut_with_id(&path, &exe, true, id);
             }
         }
-    }
+    });
 }
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spotirust";
@@ -142,6 +161,10 @@ fn apartment() -> Result<Apartment> {
 }
 
 fn shortcut(path: &Path, exe: &Path, create: bool) -> Result<bool> {
+    shortcut_with_id(path, exe, create, APP_ID)
+}
+
+fn shortcut_with_id(path: &Path, exe: &Path, create: bool, id: &str) -> Result<bool> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let file: IPersistFile = link.cast()?;
@@ -164,7 +187,7 @@ fn shortcut(path: &Path, exe: &Path, create: bool) -> Result<bool> {
             }
             if !create { return Ok(false); }
             let props: IPropertyStore = link.cast()?;
-            if props.GetValue(&PKEY_AppUserModel_ID).is_ok_and(|v| v == PROPVARIANT::from(APP_ID)) {
+            if props.GetValue(&PKEY_AppUserModel_ID).is_ok_and(|v| v == PROPVARIANT::from(id)) {
                 return Ok(false);
             }
         }
@@ -175,7 +198,7 @@ fn shortcut(path: &Path, exe: &Path, create: bool) -> Result<bool> {
             link.SetIconLocation(&target, 0)?;
             link.SetDescription(&HSTRING::from("SpotiRust"))?;
             let props: IPropertyStore = link.cast()?;
-            props.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(APP_ID))?;
+            props.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id))?;
             props.Commit()?;
             file.Save(&name, true)?;
         }
@@ -286,6 +309,12 @@ impl Locations {
         }
         result
     }
+}
+
+pub(super) fn install_new_user(source: &Path) -> std::result::Result<(), String> {
+    let dir = default_dir();
+    Locations::user(true).and_then(|locations| locations.install(source, &dir))
+        .map_err(|e| e.to_string())
 }
 
 pub fn desktop_selected() -> bool {

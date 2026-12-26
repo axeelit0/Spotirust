@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod rollback;
+mod tour;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API: &str = "https://api.github.com/repos/axeelit0/Spotirust/releases/latest";
@@ -59,7 +60,8 @@ fn parse_version(raw: &str) -> (u32, u32, u32) {
 }
 
 pub(super) fn version_newer(latest: &str, current: &str) -> bool {
-    parse_version(latest) > parse_version(current)
+    let order = |v: &str| (parse_version(v), v.trim().ends_with("-hotfix"));
+    order(latest) > order(current)
 }
 
 fn checksum_from_sums(text: &str, asset: &str) -> Option<String> {
@@ -112,7 +114,8 @@ fn http_client(seconds: u64) -> Result<reqwest::blocking::Client, String> {
 fn stable_version(release: &ReleaseJson) -> Option<String> {
     let version = release.tag_name.strip_prefix('v')?;
     let (a, b, c) = parse_version(version);
-    (!release.draft && !release.prerelease && version == format!("{a}.{b}.{c}"))
+    let base = version.strip_suffix("-hotfix").unwrap_or(version);
+    (!release.draft && !release.prerelease && base == format!("{a}.{b}.{c}"))
         .then(|| version.to_owned())
 }
 
@@ -1291,6 +1294,8 @@ fn remember_version(dir: &Path, current: &str) {
 #[derive(Default)]
 pub(super) struct News {
     welcome: bool,
+    slide: usize,
+    slide_since: Option<f64>,
     opened: Option<f64>,
     closing: Option<f64>,
     pending: Option<PathBuf>,
@@ -1366,38 +1371,26 @@ impl News {
         }
         background.fill(body, 0., Color::black(0.23 * t));
         drop(background);
-        let mut done = ctx.input.take_key(Key::Escape)
-            || ctx.input.take_key(Key::Enter)
-            || ctx.input.take_key(Key::Space);
+        let skip = ctx.input.take_key(Key::Escape);
+        let mut done = ctx.input.take_key(Key::Enter) || ctx.input.take_key(Key::Space)
+            || (self.welcome && ctx.input.take_key(Key::Right));
+        let mut back = self.welcome && ctx.input.take_key(Key::Left);
         welcome_panel("updated", screen, t, 0.)
             .material(Material { tint: Some(Color::hex(0x141619).fade(0.78)), tint_follow: 0., ..ctx.theme.thick })
             .order(Order::Popup)
             .show(ctx, |ui| {
                 let a = ui.available();
-                let mark = Rect::from_center_size(vec2(a.center().x, a.top() + 27.), vec2(60., 60.));
-                chrome::app_mark(ui, mark);
-                ui.painter().stroke(mark, 13.5, 1., Color::white(0.22));
-                let (title, subtitle) = if self.welcome {
-                    (tr("Discover Spotirust"), tf("Version {version}", &[("version", CURRENT_VERSION)]))
-                } else {
-                    (tr("Release notes"), tr("Scroll down for previous versions").to_owned())
-                };
-                center(ui, sub(a, 0., 64., a.width(), 36.), title, 26., Weight::Bold, Color::hex(0xe5e7ea));
-                center(ui, sub(a, 0., 100., a.width(), 22.), &subtitle, 13., Weight::Medium, Color::hex(0xaaafb6));
                 if self.welcome {
-                    let features = [
-                        (Icon::Music, tr("Play Spotify and your local music files")),
-                        (Icon::Sliders, tr("Shape your sound with the equalizer and effects")),
-                        (Icon::Lyrics, tr("Follow synced lyrics, even in the mini player")),
-                        (Icon::Devices, tr("Control other devices with Spotify Connect")),
-                    ];
-                    for (i, (icon, line)) in features.into_iter().enumerate() {
-                        let y = 138. + i as f32 * 39.;
-                        ui.painter().icon(sub(a, 14., y, 24., 36.).center(), 19., icon, Color::hex(0xc0c6ce));
-                        let l = clamp(ui, line, 14.5, Weight::Medium, a.width() - 60., 2);
-                        ui.painter().text(vec2(a.left() + 50., a.top() + y + 18. - l.size.y * 0.5), &l, text_color());
+                    tour::slide(ui, a, self.slide, *self.slide_since.get_or_insert(now));
+                    if self.slide > 0 {
+                        back |= pill(ui, "tour-back", sub(a, 0., 310., 128., 50.), tr("Back"), None, false);
                     }
                 } else {
+                    let mark = Rect::from_center_size(vec2(a.center().x, a.top() + 27.), vec2(60., 60.));
+                    chrome::app_mark(ui, mark);
+                    ui.painter().stroke(mark, 13.5, 1., Color::white(0.22));
+                    center(ui, sub(a, 0., 64., a.width(), 36.), tr("Release notes"), 26., Weight::Bold, Color::hex(0xe5e7ea));
+                    center(ui, sub(a, 0., 100., a.width(), 22.), tr("Scroll down for previous versions"), 13., Weight::Medium, Color::hex(0xaaafb6));
                     let area = sub(a, 4., 128., a.width() - 8., 165.);
                     ui.in_rect(("history", open.to_bits()), area, |ui| {
                         ScrollArea::new().id("release-history").height(area.height()).fade(6., 14.).show(ui, |ui| {
@@ -1420,12 +1413,20 @@ impl News {
                         });
                     });
                 }
+                let x = if self.welcome && self.slide > 0 { 140. } else { 0. };
                 done |= update_secondary(
                     ui,
-                    sub(a, 0., 306., a.width(), 58.),
-                    if self.welcome { tr("Continue") } else { tr("OK") },
+                    sub(a, x, 306., a.width() - x, 58.),
+                    if !self.welcome { tr("OK") } else if self.slide == 2 { tr("Continue") } else { tr("Next") },
                 );
             });
+        if self.welcome && !skip && self.closing.is_none() && (back || (done && self.slide < 2)) {
+            self.slide = if back { self.slide.saturating_sub(1) } else { self.slide + 1 };
+            self.slide_since = Some(now);
+            ctx.request_repaint();
+            return false;
+        }
+        done |= skip;
         if !self.welcome && (t >= 0.95 || done) {
             if let Some(dir) = self.pending.take() {
                 remember_version(&dir, CURRENT_VERSION);
@@ -1460,6 +1461,8 @@ mod tests {
         release.prerelease = true;
         assert!(stable_version(&release).is_none());
         release.prerelease = false;
+        release.tag_name = "v0.2.11-hotfix".into();
+        assert_eq!(stable_version(&release).as_deref(), Some("0.2.11-hotfix"));
         for tag in ["v0.2.9-beta", "v2.0", "v3.0.1/extra"] {
             release.tag_name = tag.into();
             assert!(stable_version(&release).is_none());
@@ -1496,7 +1499,7 @@ mod tests {
         assert!(!pending_news(&dir, "0.1.3"));
         remember_version(&dir, "0.1.4");
         assert!(!pending_news(&dir, "0.1.4"));
-        remember_version(&dir, "0.2.10");
+        remember_version(&dir, "0.2.11");
         assert!(!News::welcome(dir.clone()).unwrap().welcome);
         fs::remove_dir_all(dir).unwrap();
         let releases: Vec<_> = history().collect();
@@ -1510,6 +1513,9 @@ mod tests {
     fn compares_versions() {
         assert!(version_newer("v0.2.0", "0.1.0"));
         assert!(version_newer("0.2.10", "0.2.9"));
+        assert!(version_newer("0.2.11-hotfix", "0.2.11"));
+        assert!(!version_newer("0.2.11", "0.2.11-hotfix"));
+        assert!(version_newer("0.2.12", "0.2.11-hotfix"));
         assert!(!version_newer("v0.2.0", "0.2.0"));
         assert!(!version_newer("0.1.9", "0.2.0"));
         assert_eq!(parse_version("v1.2.3-beta"), (1, 2, 3));
