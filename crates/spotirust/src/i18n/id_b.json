@@ -1,4 +1,6 @@
 {
+ "The playback tabs now sit in the center of the settings panel, even when you resize the window.": "Tab pemutaran kini tetap berada di tengah panel pengaturan saat ukuran jendela berubah.",
+ "You can now see your music and cover art more clearly behind release notes and update prompts.": "Pemutar dan sampul lagu kini terlihat lebih jelas di balik catatan rilis dan pemberitahuan pembaruan.",
  "Playback tabs now take up less space. The glass highlight follows the width of each label.": "Tab pemutaran kini lebih ringkas. Sorotan kaca menyesuaikan dengan panjang teks tiap pilihan.",
  "On Windows, Spotirust can now download updates from GitHub automatically. You decide when to restart. You can turn this off in Settings → About.": "Di Windows, Spotirust kini bisa mengunduh pembaruan otomatis dari GitHub. Kamu yang menentukan kapan aplikasi dimulai ulang. Fitur ini bisa dinonaktifkan di Pengaturan → Tentang.",
  "Check for and download updates automatically": "Periksa dan unduh pembaruan otomatis",

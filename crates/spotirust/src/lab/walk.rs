@@ -1881,6 +1881,42 @@ async fn player_menu_languages() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs SPOTIRUST_FIXTURE and a GPU"]
+async fn release_gallery() {
+    let mut w = Walk::playing(NORMAL).await;
+    i18n::set(Language::English);
+    w.desk().extra.language = Some(Language::English);
+    w.app.0.set_skin(&mut w.host.ctx, Skin::Glass);
+    w.go(Route::home()).await;
+    if !w.desk().v.rail {
+        w.click("Show covers only");
+        w.wait().await;
+    }
+    w.at(Vec2::ZERO);
+    w.frames(20);
+    w.save("home");
+    w.desk().news = Some(updater::News::review(w.host.ctx.time));
+    w.wait().await;
+    w.save("notes");
+    w.tap(Key::Escape);
+    w.wait().await;
+    assert!(w.desk().news.is_none());
+    w.desk().v.pane = Pane::Queue;
+    w.go(list("m_rain")).await;
+    w.save("queue");
+    w.desk().v.pane = Pane::None;
+    w.go(Route::Settings).await;
+    w.settings_tab("Lyrics");
+    w.wait().await;
+    w.save("playback");
+    w.settings_tab("Equalizer");
+    w.wait().await;
+    w.click("Equalizer");
+    w.wait().await;
+    w.save("equalizer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs SPOTIRUST_FIXTURE and a GPU"]
 async fn settings_tabs_and_volume() {
     for (skin, size, tag) in [
         (Skin::Spotify, NORMAL, "spotify"),
@@ -1951,6 +1987,12 @@ async fn settings_tabs_and_volume() {
                 w.wait().await;
                 let span = w.top(tr("Audio")).x - w.top(tr("Lyrics")).x;
                 assert!(span > 0. && span < 410., "playback sections should fit their labels");
+                let tab = |label| w.host.ctx.access_nodes().iter()
+                    .filter(|n| n.role == rust_glass::accessibility::Role::Tab && n.label == tr(label))
+                    .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top())).unwrap().rect;
+                let main = tab("General").left() + tab("About").right();
+                let sections = tab("Lyrics").left() + tab("Audio").right();
+                assert!((main - sections).abs() <= 2., "playback sections must stay centered");
                 if size == SMALL {
                     w.scroll_to(tr("Auto"), 210.).await;
                 }

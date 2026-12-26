@@ -1,3 +1,10 @@
+# Spotirust 0.2.9
+
+## What’s new
+
+- The playback tabs now sit in the center of the settings panel, even when you resize the window.
+- You can now see your music and cover art more clearly behind release notes and update prompts.
+
 # Spotirust 0.2.8
 
 ## What’s new

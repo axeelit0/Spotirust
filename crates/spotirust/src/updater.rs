@@ -931,13 +931,7 @@ impl Updater {
             layer,
             Sense::Click,
         );
-        {
-            let mut p = ctx.painter(layer, screen);
-            if !reduce && t > 0.01 {
-                p.blur(screen, 0., 16. * t);
-            }
-            p.fill(screen, 0., Color::black(0.48 * t));
-        }
+        ctx.painter(layer, screen).fill(screen, 0., Color::black(0.23 * t));
         let panel_rect = area.scale_from_center(1. - 0.05 * (1. - t), 1. - 0.05 * (1. - t));
         let mut clicked_primary = false;
         let mut clicked_secondary = false;
@@ -959,6 +953,7 @@ impl Updater {
             .as_ref()
             .is_some_and(|t| t.progress.paused.load(Ordering::Relaxed));
         Panel::new(("update-modal", self.opened.to_bits()), panel_rect)
+            .material(Material { tint: Some(Color::hex(0x141619).fade(0.78)), tint_follow: 0., ..ctx.theme.thick })
             .presence(t)
             .order(Order::Popup)
             .padding(0.)
@@ -1353,13 +1348,7 @@ impl News {
         let top = if chrome::OWN_FRAME { 36. } else { 0. };
         let body = sub(screen, 0., top, screen.width(), screen.height() - top);
         ctx.interact(Id::new("news-block"), body, screen, layer, Sense::Click);
-        let blur = !ctx.theme.reduce_motion && ctx.quality != Quality::Low;
-        let mut p = ctx.painter(layer, screen);
-        if blur && t > 0.01 {
-            p.blur(body, 0., 6. * t);
-        }
-        p.fill(body, 0., Color::black(0.42 * t));
-        drop(p);
+        ctx.painter(layer, screen).fill(body, 0., Color::black(0.23 * t));
         let mut done = ctx.input.take_key(Key::Escape)
             || ctx.input.take_key(Key::Enter)
             || ctx.input.take_key(Key::Space);
@@ -1490,7 +1479,7 @@ mod tests {
         assert!(!pending_news(&dir, "0.1.3"));
         remember_version(&dir, "0.1.4");
         assert!(!pending_news(&dir, "0.1.4"));
-        remember_version(&dir, "0.2.7");
+        remember_version(&dir, "0.2.8");
         assert!(!News::welcome(dir.clone()).unwrap().welcome);
         fs::remove_dir_all(dir).unwrap();
         let releases: Vec<_> = history().collect();

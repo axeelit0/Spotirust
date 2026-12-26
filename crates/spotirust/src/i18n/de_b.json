@@ -1,4 +1,6 @@
 {
+ "The playback tabs now sit in the center of the settings panel, even when you resize the window.": "Die Tabs für die Wiedergabe bleiben in den Einstellungen zentriert, auch wenn du die Fenstergröße änderst.",
+ "You can now see your music and cover art more clearly behind release notes and update prompts.": "Hinter den Versionshinweisen und Update-Meldungen sind deine Musik und das Cover jetzt besser zu erkennen.",
  "Playback tabs now take up less space. The glass highlight follows the width of each label.": "Die Wiedergabe-Tabs sind kompakter. Die gläserne Markierung passt sich der Länge der Beschriftung an.",
  "On Windows, Spotirust can now download updates from GitHub automatically. You decide when to restart. You can turn this off in Settings → About.": "Unter Windows kann Spotirust Updates automatisch von GitHub laden. Du entscheidest, wann du neu startest. Unter Einstellungen → Info kannst du die Funktion deaktivieren.",
  "Check for and download updates automatically": "Automatisch nach Updates suchen und sie herunterladen",

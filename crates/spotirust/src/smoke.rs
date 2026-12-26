@@ -113,7 +113,7 @@ fn login_screens() {
     host.step(&mut app, 0.04, &[E::Key(Key::Enter)]);
     host.settle(&mut app, 0.6);
     assert!(app.welcome.as_ref().is_some_and(updater::News::visible));
-    save(&host, "release-0.2.8.png");
+    save(&host, "release-0.2.9.png");
     host.step(&mut app, 0.03, &[E::PointerMoved(vec2(360., 285.))]);
     host.step(&mut app, 0.03, &[E::Scroll(vec2(0., -600.))]);
     host.settle(&mut app, 0.65);

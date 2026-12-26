@@ -1137,7 +1137,12 @@ impl Desk {
         let scale = width / natural;
         let compact = widths.iter().any(|w| w * scale < w - 26.);
         let bar = Segmented::new(&mut index, &labels).width(width);
-        let response = ui.add(if compact { bar.icons(&icons) } else { bar.fit() });
+        let control = if compact { bar.icons(&icons) } else { bar.fit() };
+        let response = if compact_track {
+            ui.with_max_width(width, |ui| ui.add(control))
+        } else {
+            ui.add(control)
+        };
         if compact {
             for (i, label) in labels.iter().enumerate() {
                 let w = width / labels.len() as f32;
