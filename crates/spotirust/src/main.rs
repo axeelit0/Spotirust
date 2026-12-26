@@ -724,6 +724,8 @@ fn run_app() -> Result<(), String> {
         instance::Start::First(guard) => guard,
         instance::Start::Existing => return Ok(()),
     };
+    #[cfg(windows)]
+    setup::media_identity();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

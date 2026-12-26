@@ -12,6 +12,38 @@ use windows::{
     Win32::{System::Com::*, UI::Shell::*},
 };
 use windows_registry::{Transaction, CURRENT_USER};
+use windows::Win32::{
+    Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+    System::Com::StructuredStorage::PROPVARIANT,
+    UI::Shell::PropertiesSystem::IPropertyStore,
+};
+
+const APP_ID: &str = "Axeelit0.SpotiRust.Desktop";
+const PORTABLE_ID: &str = "Axeelit0.SpotiRust.Portable";
+
+/// Register before creating the first HWND. Keep media controls available even if
+/// the shell or the current user's registry is temporarily unavailable.
+pub(crate) fn media_identity() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let installed = installed(&exe);
+    let id = if installed { APP_ID } else { PORTABLE_ID };
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(id)) };
+    if let Ok(key) = CURRENT_USER.create(format!(r"Software\Classes\AppUserModelId\{id}")) {
+        let icon = exe.to_string_lossy();
+        for (name, value) in [("DisplayName", "SpotiRust"), ("IconUri", icon.as_ref())] {
+            if key.get_string(name).as_deref().ok() != Some(value) {
+                let _ = key.set_string(name, value);
+            }
+        }
+    }
+    if installed {
+        if let (Ok(_apt), Ok(locations)) = (apartment(), Locations::user(true)) {
+            for path in std::iter::once(&locations.menu).chain(locations.desktop.iter()) {
+                if path.is_file() { let _ = shortcut(path, &exe, true); }
+            }
+        }
+    }
+}
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spotirust";
 const TRAILER: &[u8; 18] = b"Spotirust.Setup.v1";
@@ -114,7 +146,8 @@ fn shortcut(path: &Path, exe: &Path, create: bool) -> Result<bool> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let file: IPersistFile = link.cast()?;
         let name = HSTRING::from(path.as_os_str());
-        if path.try_exists()? {
+        let existing = path.try_exists()?;
+        if existing {
             file.Load(&name, STGM_READ)?;
             let mut buf = [0; 32768];
             link.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
@@ -129,16 +162,24 @@ fn shortcut(path: &Path, exe: &Path, create: bool) -> Result<bool> {
             if !create && ours {
                 fs::remove_file(path)?;
             }
-            return Ok(false);
+            if !create { return Ok(false); }
+            let props: IPropertyStore = link.cast()?;
+            if props.GetValue(&PKEY_AppUserModel_ID).is_ok_and(|v| v == PROPVARIANT::from(APP_ID)) {
+                return Ok(false);
+            }
         }
         if create {
             let target = HSTRING::from(exe.as_os_str());
             link.SetPath(&target)?;
             link.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap().as_os_str()))?;
             link.SetIconLocation(&target, 0)?;
+            link.SetDescription(&HSTRING::from("SpotiRust"))?;
+            let props: IPropertyStore = link.cast()?;
+            props.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(APP_ID))?;
+            props.Commit()?;
             file.Save(&name, true)?;
         }
-        Ok(create)
+        Ok(create && !existing)
     }
 }
 
@@ -332,6 +373,7 @@ fn remove_installed() -> Result<()> {
     for path in std::iter::once(&locations.menu).chain(locations.desktop.iter()) {
         let _ = shortcut(path, &exe, false);
     }
+    let _ = CURRENT_USER.remove_tree(format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
     Ok(())
 }
 
@@ -382,6 +424,13 @@ mod tests {
             assert_eq!(fs::read(&exe)?, payload);
             assert!(desktop.is_file());
             let _apt = apartment()?;
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                let file: IPersistFile = link.cast()?;
+                file.Load(&HSTRING::from(desktop.as_os_str()), STGM_READ)?;
+                let props: IPropertyStore = link.cast()?;
+                assert_eq!(props.GetValue(&PKEY_AppUserModel_ID)?, PROPVARIANT::from(APP_ID));
+            }
             shortcut(&desktop, &setup, false)?;
             assert!(desktop.exists());
             shortcut(&desktop, &exe, false)?;

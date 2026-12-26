@@ -355,6 +355,7 @@ fn remote_caps(device: &connect::DeviceView, restrictions: connect::RemoteRestri
 
 #[derive(Clone,Default)]
 pub struct LyricsPanel {
+    pub delay:u64,
     pub offset:i64,
     pub open:bool,
     pub local:bool,
@@ -418,7 +419,7 @@ impl MiniLyricsCache{
         }
         if self.worker.is_some(){ctx.request_repaint_after(Duration::from_millis(80));}
         LyricsPanel{open:true,local:true,loading:self.requested&&self.path.is_some()&&!self.ready,
-            can_load:self.path.is_some()&&(!self.requested||self.ready&&self.page.is_none()),page:self.page.clone(),error:None,offset:0}
+            can_load:self.path.is_some()&&(!self.requested||self.ready&&self.page.is_none()),page:self.page.clone(),error:None,offset:0,delay:0}
     }
 }
 type ArtPixels = (u32, u32, Vec<u8>);
@@ -595,7 +596,7 @@ fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
     };
     let src=rect(a.left()+75.,a.top()+5.,(a.width()-85.).max(1.),21.);
     crate::verse::provider_line(ui,src,l,source,10.);
-    let active=crate::playback::active_line(l,snapshot.position_ms.saturating_add_signed(snapshot.lyrics.offset));
+    let active=crate::playback::active_line(l,snapshot.position_ms.saturating_sub(snapshot.lyrics.delay).saturating_add_signed(snapshot.lyrics.offset));
     let synced=l.sync_type!="UNSYNCED";
     let lines=&l.lines[..l.lines.len().min(2048)];
     let page_id=Arc::as_ptr(page.unwrap()) as usize;
@@ -854,7 +855,10 @@ impl Desk {
                 }
             }else{self.v.mini_lyrics.clear();LyricsPanel{open:true,..Default::default()}};
         if lyrics_open {
-            if let Some(t)=&song { lyric_panel.offset=self.extra.lyric_offset(&t.uri); }
+            if let (Some(t), Some(Page::Lyrics(l))) = (&song, lyric_panel.page.as_deref()) {
+                let delay = if self.remote_target().is_none() { self.audio.output_delay_ms } else { 0 };
+                (lyric_panel.offset, lyric_panel.delay) = self.extra.lyric_timing(&t.uri, l.correction_ms, delay);
+            }
         }
         let snap=Snapshot {
             track_key:song.as_ref().map(|t|format!("{}:{}",t.uri,self.audio.playback_generation)).unwrap_or_default(),

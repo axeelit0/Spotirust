@@ -1,4 +1,12 @@
 {
+ "You can now go back to a previous version on Windows. We back up your settings first and pause automatic updates.": "W systemie Windows możesz teraz wrócić do wcześniejszej wersji. Najpierw zapiszemy kopię ustawień i wstrzymamy automatyczne aktualizacje.",
+ "Lyrics now account for audio buffering and compare timestamps across sources to catch songs that are out of sync. Manual offsets take priority.": "Synchronizacja tekstu uwzględnia teraz bufor dźwięku i porównuje znaczniki czasu z różnych źródeł. Ręczna korekta ma pierwszeństwo.",
+ "Windows media controls now show SpotiRust and the current cover art. Settings tabs are more compact and the background blurs behind these notes.": "Panel odtwarzania w Windows pokazuje teraz nazwę SpotiRust i okładkę utworu. Karty ustawień zajmują mniej miejsca, a tło za tym oknem jest rozmyte.",
+ "Previous versions": "Poprzednie wersje",
+ "Choose a version": "Wybierz wersję",
+ "Restore version": "Przywróć wersję",
+ "Restore and restart": "Przywróć i uruchom ponownie",
+ "Restoring a version backs up your settings and pauses automatic updates until you turn them on again.": "Po przywróceniu wersji zapiszemy kopię ustawień i wstrzymamy automatyczne aktualizacje do czasu ich ponownego włączenia.",
  "After an update, release notes now wait for Home to load so you can see your music behind them.": "Po aktualizacji opis zmian pojawi się dopiero po wczytaniu strony głównej. Dzięki temu w tle zobaczysz swoją muzykę.",
  "The playback tabs now sit in the center of the settings panel, even when you resize the window.": "Karty odtwarzania są teraz wyśrodkowane w panelu ustawień, nawet po zmianie rozmiaru okna.",
  "You can now see your music and cover art more clearly behind release notes and update prompts.": "Za informacjami o wersji i powiadomieniami o aktualizacji lepiej widać odtwarzacz i okładkę.",

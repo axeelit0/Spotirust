@@ -11,6 +11,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod rollback;
+
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API: &str = "https://api.github.com/repos/axeelit0/Spotirust/releases/latest";
 const DOWNLOAD_ROOT: &str = "https://github.com/axeelit0/Spotirust/releases/download";
@@ -820,7 +823,8 @@ impl Updater {
         self.transfer = Some(Transfer { progress, rx });
     }
 
-    pub fn show(&mut self, ctx: &mut Context, reduce: bool, automatic: bool) -> bool {
+    pub fn show(&mut self, ctx: &mut Context, reduce: bool, manual_updates: &mut bool) -> bool {
+        let automatic = !*manual_updates;
         if automatic { self.automatic_check(ctx); }
         let now = ctx.time;
         // Poll the background update check.
@@ -921,6 +925,7 @@ impl Updater {
             ctx.request_repaint();
         }
         let release = self.offer.clone().unwrap();
+        let older = version_newer(CURRENT_VERSION, &release.version);
         let screen = ctx.screen;
         let area = Rect::from_center_size(screen.center(), vec2(446., 274.));
         let layer = ctx.layer(Id::new("update-modal-scrim"), Order::Modal);
@@ -980,7 +985,7 @@ impl Updater {
                 center(
                     ui,
                     sub(full, 16., 24., full.width() - 32., 40.),
-                    tr("Update Available"),
+                    if older { tr("Restore version") } else { tr("Update Available") },
                     27.,
                     Weight::Bold,
                     WHITE,
@@ -1026,11 +1031,11 @@ impl Updater {
                         tr("Pause")
                     }
                 } else if ready {
-                    tr("Update & Restart")
+                    if older { tr("Restore and restart") } else { tr("Update & Restart") }
                 } else if failed {
                     tr("Try Again")
                 } else {
-                    tr("Update Now")
+                    if older { tr("Download") } else { tr("Update Now") }
                 };
                 clicked_primary = update_primary(
                     ui,
@@ -1056,8 +1061,14 @@ impl Updater {
                 t.progress.paused.store(now_paused, Ordering::Relaxed);
             } else if self.ready.is_some() {
                 let mut staged = self.ready.take().unwrap();
-                match staged.install() {
+                let mut install = || staged.install();
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                let result = if older { rollback::install(&user_data::data_dir(), install) } else { install() };
+                #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+                let result = install();
+                match result {
                     Ok(()) => {
+                        if older { *manual_updates = true; }
                         self.installed = true;
                         self.restarting = true;
                         ctx.host_commands
@@ -1348,7 +1359,13 @@ impl News {
         let top = if chrome::OWN_FRAME { 36. } else { 0. };
         let body = sub(screen, 0., top, screen.width(), screen.height() - top);
         ctx.interact(Id::new("news-block"), body, screen, layer, Sense::Click);
-        ctx.painter(layer, screen).fill(body, 0., Color::black(0.23 * t));
+        let blur = ctx.quality != Quality::Low;
+        let mut background = ctx.painter(layer, screen);
+        if blur && t > 0.01 {
+            background.blur(body, 0., 4. * t);
+        }
+        background.fill(body, 0., Color::black(0.23 * t));
+        drop(background);
         let mut done = ctx.input.take_key(Key::Escape)
             || ctx.input.take_key(Key::Enter)
             || ctx.input.take_key(Key::Space);
@@ -1479,7 +1496,7 @@ mod tests {
         assert!(!pending_news(&dir, "0.1.3"));
         remember_version(&dir, "0.1.4");
         assert!(!pending_news(&dir, "0.1.4"));
-        remember_version(&dir, "0.2.9");
+        remember_version(&dir, "0.2.10");
         assert!(!News::welcome(dir.clone()).unwrap().welcome);
         fs::remove_dir_all(dir).unwrap();
         let releases: Vec<_> = history().collect();

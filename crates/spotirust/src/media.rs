@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicI8, Ordering};
 #[cfg(windows)]
 use windows::{
     core::{factory, Result, HSTRING},
-    Foundation::{TimeSpan, TypedEventHandler},
+    Foundation::{TimeSpan, TypedEventHandler, Uri},
+    Storage::Streams::RandomAccessStreamReference,
     Media::{
         MediaPlaybackStatus as Status, MediaPlaybackType,
         PlaybackPositionChangeRequestedEventArgs as Seek, SystemMediaTransportControls as Controls,
@@ -912,6 +913,7 @@ pub struct Media {
     keys: i64,
     seek: Option<i64>,
     last: Option<(String, Status)>,
+    cover: Option<String>,
     at: u64,
     pub direction: Arc<AtomicI8>,
 }
@@ -983,6 +985,7 @@ impl Media {
             keys,
             seek,
             last: None,
+            cover: None,
             at: 0,
             direction,
         })
@@ -1000,11 +1003,21 @@ impl Media {
         } else {
             Status::Paused
         };
-        let changed = self.last.as_ref().is_none_or(|(u, _)| u != &song.uri);
+        // Artwork may arrive after the initial metadata. Avoid allocating or
+        // refreshing the system thumbnail on progress and pause events.
+        let cover = song.art.sources.iter()
+            .filter(|s| s.url.starts_with("https://"))
+            .min_by_key(|s| s.width.or(s.height).unwrap_or(0).abs_diff(320))
+            .map(|s| s.url.as_str());
+        let changed = self.last.as_ref().is_none_or(|(u, _)| u != &song.uri)
+            || self.cover.as_deref() != cover;
         if changed {
             let d = self.controls.DisplayUpdater()?;
             d.ClearAll()?;
             d.SetType(MediaPlaybackType::Music)?;
+            if let Some(image) = cover.and_then(windows_thumbnail) {
+                let _ = d.SetThumbnail(&image);
+            }
             let m = d.MusicProperties()?;
             m.SetTitle(&HSTRING::from(&song.title))?;
             m.SetArtist(&HSTRING::from(&song.artist_names))?;
@@ -1012,6 +1025,7 @@ impl Media {
                 m.SetAlbumTitle(&HSTRING::from(&album.name))?
             }
             d.Update()?;
+            self.cover = cover.map(str::to_owned);
             self.controls.SetIsEnabled(true)?;
         }
         if changed || self.last.as_ref().is_none_or(|(_, s)| *s != status) {
@@ -1033,6 +1047,19 @@ impl Media {
         self.controls.UpdateTimelineProperties(&t)
     }
 }
+#[cfg(windows)]
+fn windows_thumbnail(url: &str) -> Option<RandomAccessStreamReference> {
+    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
+    RandomAccessStreamReference::CreateFromUri(&uri).ok()
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cover_reference() {
+    assert!(windows_thumbnail("https://i.scdn.co/image/testcover").is_some());
+    assert!(windows_thumbnail("").is_none());
+}
+
 #[cfg(windows)]
 fn command(button: Button, running: bool) -> Option<PlayerCommand> {
     Some(match button {

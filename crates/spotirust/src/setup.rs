@@ -7,6 +7,7 @@ use updater::{update_primary, update_secondary, CURRENT_VERSION};
 mod drives;
 mod install;
 pub(crate) use install::{downloads_dir, same_target};
+pub(crate) use install::media_identity;
 
 pub fn startup() -> Option<Result<(), String>> {
     let exe = std::env::current_exe().ok()?;

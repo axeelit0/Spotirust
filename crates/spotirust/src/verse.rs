@@ -277,8 +277,9 @@ impl Desk {
         let running = !old && self.audio.is_playing() && !self.extra.reduce;
         let clock = LyricClock::update(ui.ctx.try_get(clock_id), pos, ui.ctx.time, running);
         ui.ctx.set(clock_id, clock);
-        let offset = self.extra.lyric_offset(&song.uri);
-        let now = (clock.shown.round() as u64).saturating_add_signed(offset);
+        let delay = if self.remote_target().is_none() { self.audio.output_delay_ms } else { 0 };
+        let (offset, delay) = self.extra.lyric_timing(&song.uri, l.correction_ms, delay);
+        let now = (clock.shown.round() as u64).saturating_sub(delay).saturating_add_signed(offset);
         let active = active_line(l, now);
         let width = a.width().min(1380.);
         let synced = l.sync_type != "UNSYNCED";
@@ -610,6 +611,14 @@ fn lyric_adjustments_are_saved_per_song() {
     let prefs: crate::model::Extras = serde_json::from_str(&saved).unwrap();
     assert_eq!(prefs.lyric_offset("one"), -300);
     assert_eq!(prefs.lyric_offset("two"), 100);
+    assert_eq!(prefs.lyric_timing("one", -2000, 100), (-300, 0));
+    let mut prefs = prefs;
+    prefs.offset = -200;
+    assert_eq!(prefs.lyric_timing("two", -1800, 100), (-2000, 0));
+    assert_eq!(prefs.lyric_timing("three", 0, 100), (-200, 0));
+    prefs.offset = 0;
+    assert_eq!(prefs.lyric_timing("one", -2000, 100), (-400, 0));
+    assert_eq!(prefs.lyric_timing("two", -2000, 100), (-2000, 100));
 }
 
 #[test]

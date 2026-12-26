@@ -1,4 +1,12 @@
 {
+ "You can now go back to a previous version on Windows. We back up your settings first and pause automatic updates.": "В Windows можно вернуться к предыдущей версии. Сначала мы сохраним копию настроек и приостановим автоматические обновления.",
+ "Lyrics now account for audio buffering and compare timestamps across sources to catch songs that are out of sync. Manual offsets take priority.": "Для синхронизации текста учитывается задержка аудиобуфера и сравниваются метки времени из разных источников. Ручная поправка имеет приоритет.",
+ "Windows media controls now show SpotiRust and the current cover art. Settings tabs are more compact and the background blurs behind these notes.": "На панели управления воспроизведением Windows теперь видны SpotiRust и обложка трека. Вкладки настроек стали компактнее, а фон за этим окном размыт.",
+ "Previous versions": "Предыдущие версии",
+ "Choose a version": "Выберите версию",
+ "Restore version": "Вернуться к старой версии",
+ "Restore and restart": "Вернуться и перезапустить",
+ "Restoring a version backs up your settings and pauses automatic updates until you turn them on again.": "При возврате сохранится копия настроек. Автоматические обновления будут приостановлены, пока вы не включите их снова.",
  "After an update, release notes now wait for Home to load so you can see your music behind them.": "После обновления заметки о версии появляются, когда главная страница уже загрузилась. Так ваша музыка остаётся видна на фоне.",
  "The playback tabs now sit in the center of the settings panel, even when you resize the window.": "Вкладки воспроизведения теперь остаются по центру панели настроек, даже если изменить размер окна.",
  "You can now see your music and cover art more clearly behind release notes and update prompts.": "Теперь за описанием версии и уведомлениями об обновлении лучше видны плеер и обложка.",

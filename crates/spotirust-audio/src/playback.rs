@@ -708,6 +708,43 @@ enum Output {
     Device(cpal::Device, cpal::StreamConfig),
 }
 
+/// End of the last submitted block on the device clock, relative to this stream.
+/// Reads never take a lock or change the transport position used by seeks and mixes.
+struct OutputClock {
+    origin: Instant,
+    end_us: AtomicU64,
+}
+
+impl OutputClock {
+    fn new() -> Self {
+        Self { origin: Instant::now(), end_us: AtomicU64::new(0) }
+    }
+
+    fn submit(&self, now_us: u64, pending: Duration, frames: usize, rate: u32) {
+        let block = frames as u64 * 1_000_000 / u64::from(rate.max(1));
+        let delay = pending.as_micros().saturating_add(block as u128);
+        // A missing/discontinuous device timestamp must never move lyrics by seconds.
+        if delay <= 500_000 {
+            self.end_us.store(now_us + delay as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn remaining(&self, now_us: u64) -> u64 {
+        self.end_us.load(Ordering::Relaxed).saturating_sub(now_us) / 1000
+    }
+}
+
+#[test]
+fn lyric_output_clock_counts_only_unheard_frames() {
+    let c = OutputClock::new();
+    c.submit(500_000, Duration::from_millis(190), 480, 48_000);
+    assert_eq!(c.remaining(500_000), 200);
+    assert_eq!(c.remaining(535_000), 165);
+    assert_eq!(c.remaining(800_000), 0);
+    c.submit(900_000, Duration::from_secs(2), 441, 44_100);
+    assert_eq!(c.remaining(900_000), 0);
+}
+
 /// Keeps an output playing until it is dropped.
 enum Stream {
     #[cfg(any(test, feature = "lab"))]
@@ -716,6 +753,7 @@ enum Stream {
     Server(pulse::Stream),
     Device {
         _stream: cpal::Stream,
+        clock: Arc<OutputClock>,
         _device: cpal::Device,
     },
 }
@@ -801,13 +839,20 @@ impl Output {
             }
             Self::Device(device, config) => {
                 let fill = Arc::new(Mutex::new(fill));
+                let clock = Arc::new(OutputClock::new());
                 let build = |config: cpal::StreamConfig| {
                     let fill = fill.clone();
+                    let clock = clock.clone();
+                    let channels = usize::from(config.channels.max(1));
                     #[cfg(target_os = "windows")]
                     let mut boost = mmcss::Boost::new();
                     device.build_output_stream(
                         config,
-                        move |output: &mut [f32], _| {
+                        move |output: &mut [f32], info| {
+                            let ts = info.timestamp();
+                            if let Some(delay) = ts.playback.checked_duration_since(ts.callback) {
+                                clock.submit(clock.origin.elapsed().as_micros() as u64, delay, output.len() / channels, rate);
+                            }
                             #[cfg(target_os = "windows")]
                             boost.ensure();
                             if let Ok(mut fill) = fill.lock() {
@@ -837,6 +882,7 @@ impl Output {
                 stream.play().map_err(|e| format!("play stream: {e}"))?;
                 Ok(Stream::Device {
                     _stream: stream,
+                    clock,
                     _device: device,
                 })
             }
@@ -1439,6 +1485,18 @@ impl Player {
         match &self.inner {
             PlayerInner::Full(f) => f.eq.set(enabled, gains),
             PlayerInner::Stream(s) => s.shared.eq.set(enabled, gains),
+        }
+    }
+
+    pub fn output_delay_ms(&self) -> u64 {
+        let stream = match &self.inner {
+            PlayerInner::Full(f) => &f.stream,
+            PlayerInner::Stream(s) => &s.stream,
+        };
+        match stream {
+            Stream::Device { clock, .. } => clock.remaining(clock.origin.elapsed().as_micros() as u64),
+            #[cfg(any(test, feature = "lab", target_os = "linux"))]
+            _ => 0, // PulseAudio is already compensated in position_ms.
         }
     }
 

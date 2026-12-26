@@ -497,7 +497,7 @@ impl Desk {
                 ctx.request_repaint();
             }
         } else {
-            self.updater.show(ctx, self.extra.reduce, !self.extra.manual_updates);
+            self.updater.show(ctx, self.extra.reduce, &mut self.extra.manual_updates);
         }
         self.dj_dismiss(ctx);
     }

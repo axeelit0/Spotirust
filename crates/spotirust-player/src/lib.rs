@@ -143,6 +143,7 @@ pub struct PlayerState {
     /// Progress of a temporary editor audition, independent of the queue and seek bar.
     pub mix_preview: Option<f32>,
     pub position_ms: u64,
+    pub output_delay_ms: u64,
     /// Changes on every track start, even for two occurrences of the same URI.
     pub playback_generation: u64,
     pub ab_repeat: AbRepeat,
@@ -181,6 +182,7 @@ impl Default for PlayerState {
             mixing_from: None,
             mix_preview: None,
             position_ms: 0,
+            output_delay_ms: 0,
             playback_generation: 0,
             ab_repeat: AbRepeat::Off,
             ab_repeat_available: false,
@@ -2610,6 +2612,7 @@ impl Engine {
                 return;
             }
             let mut changed = self.state.position_ms != pos;
+            self.state.output_delay_ms = player.output_delay_ms();
             self.state.position_ms = pos;
             // If the next file was unavailable at the handover, the outgoing song continues.
             if pos > self.state.duration_ms && self.state.duration_ms < duration_ms {

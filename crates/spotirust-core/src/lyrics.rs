@@ -1,6 +1,7 @@
 //! Timed lyrics from interchangeable sources.
 
 mod formats;
+mod alignment;
 mod providers;
 pub mod spicy;
 pub use providers::{load_for_track, load_selected, Provider};
@@ -75,6 +76,7 @@ fn parse_syllables(
 
 #[derive(Clone, Debug, Default)]
 pub struct Lyrics {
+    pub correction_ms: i64,
     pub credits: Vec<(String, String)>,
     pub sync_type: String,
     pub lines: Vec<LyricLine>,
@@ -113,6 +115,7 @@ pub fn parse_lyrics(v: &Value) -> Option<Lyrics> {
         }
     }
     Some(Lyrics {
+        correction_ms: 0,
         credits: Vec::new(),
         sync_type,
         lines,

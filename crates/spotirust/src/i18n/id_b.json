@@ -1,4 +1,12 @@
 {
+ "You can now go back to a previous version on Windows. We back up your settings first and pause automatic updates.": "Di Windows, kamu kini bisa kembali ke versi sebelumnya. Kami akan mencadangkan pengaturanmu dan menjeda pembaruan otomatis terlebih dahulu.",
+ "Lyrics now account for audio buffering and compare timestamps across sources to catch songs that are out of sync. Manual offsets take priority.": "Sinkronisasi lirik kini memperhitungkan jeda audio dan membandingkan penanda waktu dari beberapa sumber. Penyesuaian manual tetap diutamakan.",
+ "Windows media controls now show SpotiRust and the current cover art. Settings tabs are more compact and the background blurs behind these notes.": "Kontrol media Windows kini menampilkan SpotiRust dan sampul lagu yang diputar. Tab pengaturan lebih ringkas dan latar di balik catatan ini diburamkan.",
+ "Previous versions": "Versi sebelumnya",
+ "Choose a version": "Pilih versi",
+ "Restore version": "Pulihkan versi",
+ "Restore and restart": "Pulihkan dan mulai ulang",
+ "Restoring a version backs up your settings and pauses automatic updates until you turn them on again.": "Saat kembali ke versi sebelumnya, pengaturanmu akan dicadangkan dan pembaruan otomatis dijeda sampai kamu mengaktifkannya lagi.",
  "After an update, release notes now wait for Home to load so you can see your music behind them.": "Setelah pembaruan, catatan rilis kini muncul setelah Beranda dimuat agar musikmu terlihat di latar belakang.",
  "The playback tabs now sit in the center of the settings panel, even when you resize the window.": "Tab pemutaran kini tetap berada di tengah panel pengaturan saat ukuran jendela berubah.",
  "You can now see your music and cover art more clearly behind release notes and update prompts.": "Pemutar dan sampul lagu kini terlihat lebih jelas di balik catatan rilis dan pemberitahuan pembaruan.",

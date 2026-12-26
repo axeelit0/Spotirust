@@ -582,6 +582,19 @@ impl Extras {
         i64::from(self.offset) + i64::from(self.song_offsets.get(uri).copied().unwrap_or_default())
     }
 
+    pub fn lyric_timing(&self, uri: &str, correction: i64, delay: u64) -> (i64, u64) {
+        if self.song_offsets.contains_key(uri) {
+            // This recording was calibrated by ear against the original clock.
+            (self.lyric_offset(uri), 0)
+        } else if self.offset != 0 {
+            // A global device calibration replaces the buffer estimate, but must
+            // not disable correction of a different transcript for each song.
+            (i64::from(self.offset) + correction, 0)
+        } else {
+            (correction, delay)
+        }
+    }
+
     /// AutoMix owns the transition while active. Keep the fixed fade for later.
     pub fn fixed_crossfade(&self) -> u64 {
         if self.automix { 0 } else { self.crossfade_ms.min(12_000) }

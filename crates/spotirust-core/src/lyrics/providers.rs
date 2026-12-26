@@ -1,4 +1,4 @@
-//! On-demand lookups. Stop as soon as the recording has reliable word timing.
+//! On-demand lookups. Keep the highest ranked source and check its timing.
 use super::*;
 use crate::catalog::Track;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -351,28 +351,33 @@ fn score(source: Source, l: &mut Lyrics, duration: u64) -> Option<u8> {
 }
 
 #[derive(Default)]
-struct Candidates(Option<(u8, Lyrics)>, Option<Vec<Vec<String>>>);
+struct Candidates {
+    best: Option<(u8, Lyrics)>,
+    complete: bool,
+    others: Vec<Lyrics>,
+}
 impl Candidates {
     fn add(&mut self, source: Source, candidate: Option<Lyrics>, duration: u64) {
         if let Some(mut lyrics) = candidate {
             if let Some(rank) = score(source, &mut lyrics, duration) {
-                if self.0.as_ref().is_none_or(|(best, _)| rank > *best) {
-                    let Some((_, previous)) = self.0.replace((rank, lyrics)) else { return };
+                if self.best.as_ref().is_none_or(|(best, _)| rank > *best) {
+                    let Some((_, previous)) = self.best.replace((rank, lyrics)) else { return };
                     lyrics = previous;
                 }
-                if let Some(sources) = &mut self.1 {
-                    sources.push(lyrics.lines.into_iter().map(|l| l.words).collect());
-                }
+                self.others.push(lyrics);
             }
         }
     }
     fn good(&self) -> bool {
-        self.0.as_ref().is_some_and(|(score, l)| *score >= GOOD &&
-            (self.1.is_none() || !l.lines.iter().any(|r| masked_word(&r.words))))
+        self.best.as_ref().is_some_and(|(score, l)| *score >= GOOD &&
+            (!self.complete || !l.lines.iter().any(|r| masked_word(&r.words))))
     }
     fn finish(self) -> Option<Lyrics> {
-        let (_, mut lyrics) = self.0?;
-        if let Some(sources) = self.1 {
+        let (_, mut lyrics) = self.best?;
+        lyrics.correction_ms = alignment::estimate(&lyrics, &self.others);
+        if self.complete && lyrics.lines.iter().any(|l| masked_word(&l.words)) {
+            let sources: Vec<Vec<String>> = self.others.into_iter()
+                .map(|other| other.lines.into_iter().map(|line| line.words).collect()).collect();
             for line in &mut lyrics.lines {
                 if masked_word(&line.words) { complete_line(line, &sources); }
             }
@@ -416,7 +421,7 @@ pub async fn load_selected(
         return Err(failure(false));
     }
     let duration = known.map_or(0, |t| t.duration_ms);
-    let mut best = Candidates(None, (complete && provider == Provider::Auto).then(Vec::new));
+    let mut best = Candidates { complete: complete && provider == Provider::Auto, ..Default::default() };
     let mut incomplete = false;
     let ready = |source: Source| RETRY[source as usize].load(Ordering::Relaxed) <= now();
     let run = async {
@@ -450,7 +455,7 @@ pub async fn load_selected(
             best.add(source, result.ok(), duration);
         }
         let public_sources = [Better, Lrclib, Qq];
-        if best.good() || !public_sources.iter().any(|&s| provider.allows(s)) {
+        if !public_sources.iter().any(|&s| provider.allows(s)) {
             return;
         }
         let loaded;
@@ -464,23 +469,25 @@ pub async fn load_selected(
             loaded = t;
             &loaded
         };
-        for source in public_sources {
+        let lookup = |source| async move {
             if !provider.allows(source) {
-                continue;
+                return Err(Miss::Absent);
             }
             if !ready(source) {
-                incomplete = true;
-                continue;
+                return Err(Miss::Failed);
             }
-            let candidate =
-                tokio::time::timeout(Duration::from_millis(1450), public(source, api, t))
-                    .await
-                    .unwrap_or(Err(Miss::Failed));
+            tokio::time::timeout(Duration::from_millis(1450), public(source, api, t))
+                .await.unwrap_or(Err(Miss::Failed))
+        };
+        let (better, lrc) = tokio::join!(lookup(Better), lookup(Lrclib));
+        for (source, candidate) in [(Better, better), (Lrclib, lrc)] {
             incomplete |= matches!(candidate, Err(Miss::Failed));
             best.add(source, candidate.ok(), t.duration_ms);
-            if best.good() {
-                return;
-            }
+        }
+        if !best.good() && best.others.len() < 2 {
+            let candidate = lookup(Qq).await;
+            incomplete |= matches!(candidate, Err(Miss::Failed));
+            best.add(Qq, candidate.ok(), t.duration_ms);
         }
     };
     let timed_out = tokio::time::timeout(Duration::from_secs(6), run)
@@ -511,7 +518,7 @@ mod tests {
         assert!(masked_word("a ••••• b"));
         assert!(!masked_word("normal *text*"));
         for enabled in [false, true] {
-            let mut best = Candidates(None, enabled.then(Vec::new));
+            let mut best = Candidates { complete: enabled, ..Default::default() };
             best.add(Source::Lrclib, parse_lrc(false, "Hoy naranja azul".as_bytes()), 90000);
             best.add(Source::Spotify, parse_lrc(true, b"[00:01.00]<00:01.00>Hoy <00:02.00>n***a, <00:03.00>azul"), 90000);
             let line = best.finish().unwrap().lines.remove(0);
@@ -576,7 +583,7 @@ mod tests {
         let l = decode(Source::Better, &json!({"ttml":"<tt><p begin='1s' end='4s'><span begin='1s'>Luna</span> <span begin='2s'>azul</span></p></tt>"}), &t).unwrap();
         best.add(Source::Better, Some(l), 90000);
         assert!(best.good());
-        let mut bad = best.0.unwrap().1;
+        let mut bad = best.best.unwrap().1;
         bad.lines[0].syllables[0].start = 999;
         assert!(score(Source::Better, &mut bad, 90000).unwrap() < GOOD);
         assert!(bad.lines[0].syllables.is_empty());

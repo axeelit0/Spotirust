@@ -1982,6 +1982,19 @@ async fn settings_tabs_and_volume() {
                 w.key(Key::Escape, false, false);
                 w.wait().await;
                 assert!(w.desk().news.is_none());
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                {
+                    w.click(tr("Choose a version"));
+                    w.wait().await;
+                    w.save("previous-versions");
+                    w.click("0.2.10");
+                    w.wait().await;
+                    assert!(w.desk().updater.visible());
+                    w.save("restore-confirmation");
+                    w.key(Key::Escape, false, false);
+                    w.wait().await;
+                    assert!(!w.desk().updater.visible());
+                }
             }
             if tab == SettingsTab::Lyrics {
                 w.wait().await;

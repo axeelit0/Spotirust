@@ -1133,16 +1133,13 @@ impl Desk {
         let mut index = tabs.iter().position(|&(tab, _)| tab == current).unwrap_or_default();
         let widths = labels.map(|s| ui.ctx.measure(s, 12.8, Weight::Semibold).x + 36.);
         let natural = widths.iter().sum::<f32>();
-        let width = if compact_track { ui.available_width().min(natural - 8. * N as f32) } else { ui.available_width() };
+        let padding_trim = if compact_track { 8. } else { 6. };
+        let width = ui.available_width().min(natural - padding_trim * N as f32);
         let scale = width / natural;
         let compact = widths.iter().any(|w| w * scale < w - 26.);
         let bar = Segmented::new(&mut index, &labels).width(width);
         let control = if compact { bar.icons(&icons) } else { bar.fit() };
-        let response = if compact_track {
-            ui.with_max_width(width, |ui| ui.add(control))
-        } else {
-            ui.add(control)
-        };
+        let response = ui.with_max_width(width, |ui| ui.add(control));
         if compact {
             for (i, label) in labels.iter().enumerate() {
                 let w = width / labels.len() as f32;
@@ -2013,6 +2010,19 @@ impl Desk {
         ) && !checking
         {
             self.updater.check_now();
+        }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if !checking {
+            let b = self.setting(ui, tr("Previous versions"));
+            let mut selected = 0;
+            let labels: Vec<_> = std::iter::once(tr("Choose a version"))
+                .chain(updater::Updater::previous_versions()).collect();
+            if ui.in_rect("previous-versions", b, |ui| {
+                ComboBox::new(&mut selected, &labels).width(b.width()).max_height(200.).show(ui)
+            }) && selected > 0 {
+                self.updater.offer_previous(labels[selected], ui.ctx.time);
+            }
+            para(ui, tr("Restoring a version backs up your settings and pauses automatic updates until you turn them on again."));
         }
         ui.hyperlink(
             tr("View license"),

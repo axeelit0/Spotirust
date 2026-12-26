@@ -1,3 +1,11 @@
+# Spotirust 0.2.11
+
+## What’s new
+
+- You can now go back to a previous version on Windows. We back up your settings first and pause automatic updates.
+- Lyrics now account for audio buffering and compare timestamps across sources to catch songs that are out of sync. Manual offsets take priority.
+- Windows media controls now show SpotiRust and the current cover art. Settings tabs are more compact and the background blurs behind these notes.
+
 # Spotirust 0.2.10
 
 ## What’s new

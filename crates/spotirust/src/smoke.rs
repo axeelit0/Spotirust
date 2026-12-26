@@ -106,7 +106,7 @@ async fn upgrade_over_home() {
     let (mut host, mut app) = startup_fixture(1280, 800);
     let dir = std::env::temp_dir().join(format!("spotirust-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("last-version"), "0.2.9").unwrap();
+    std::fs::write(dir.join("last-version"), "0.2.10").unwrap();
     app.welcome = updater::News::welcome(dir.clone());
     app.auth = Auth::Checking;
     let (tx, rx) = mpsc::channel();
@@ -156,7 +156,7 @@ fn login_screens() {
     host.step(&mut app, 0.04, &[E::Key(Key::Enter)]);
     host.settle(&mut app, 0.6);
     assert!(app.welcome.as_ref().is_some_and(updater::News::visible));
-    save(&host, "release-0.2.10.png");
+    save(&host, "release-0.2.11.png");
     host.step(&mut app, 0.03, &[E::PointerMoved(vec2(360., 285.))]);
     host.step(&mut app, 0.03, &[E::Scroll(vec2(0., -600.))]);
     host.settle(&mut app, 0.65);
