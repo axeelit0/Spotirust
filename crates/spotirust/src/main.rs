@@ -201,7 +201,10 @@ impl Spotirust {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Auth::Ready(s) => {
-                    self.desk = Some(Desk::new(s));
+                    let mut desk = Desk::new(s);
+                    // The signed-in shell shows pending notes once Home is ready.
+                    desk.news = self.welcome.take();
+                    self.desk = Some(desk);
                     self.login_since = None;
                     self.proxy = None;
                     self.auth = Auth::Checking;
@@ -568,7 +571,7 @@ impl App for Spotirust {
                     None => skin::store(skin),
                 }
             }
-        } else if self.welcome.is_some() {
+        } else if self.welcome.is_some() && !matches!(self.auth, Auth::Checking) {
             self.apply_skin(ctx);
             let screen = ctx.screen;
             let mut p = ctx.background();

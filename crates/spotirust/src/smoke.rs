@@ -71,13 +71,11 @@ impl App for Demo {
     }
 }
 
-#[test]
-#[ignore = "renders sign-in with a simulated pairing code on a GPU"]
-fn login_screens() {
-    let mut host = Headless::new(760, 540, 1.).unwrap();
+fn startup_fixture(width: u32, height: u32) -> (Headless, Spotirust) {
+    let mut host = Headless::new(width, height, 1.).unwrap();
     interface_font(&mut host.ctx);
     host.ctx.theme.dark = true;
-    let mut app = Spotirust {
+    let app = Spotirust {
         #[cfg(windows)]
         start_minimized: false,
         window: None,
@@ -97,6 +95,51 @@ fn login_screens() {
         stored_skin: Some(Skin::Glass),
         mini: mini::MiniWindow::default(),
     };
+    (host, app)
+}
+
+#[cfg(feature = "lab")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs SPOTIRUST_FIXTURE and a GPU"]
+async fn upgrade_over_home() {
+    assert!(std::env::var_os("SPOTIRUST_FIXTURE").is_some());
+    let (mut host, mut app) = startup_fixture(1280, 800);
+    let dir = std::env::temp_dir().join(format!("spotirust-upgrade-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("last-version"), "0.2.9").unwrap();
+    app.welcome = updater::News::welcome(dir.clone());
+    app.auth = Auth::Checking;
+    let (tx, rx) = mpsc::channel();
+    app.rx = rx;
+    host.step(&mut app, 0.02, &[E::Focus(true)]);
+    assert!(!app.welcome.as_ref().unwrap().visible());
+    tx.send(Auth::Ready(AuthSession::from_default().await.unwrap())).ok().unwrap();
+    for _ in 0..180 {
+        host.step(&mut app, 0.03, &[]);
+        if app.desk.as_ref().unwrap().news.as_ref().is_some_and(updater::News::visible) { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    host.settle(&mut app, 1.);
+    assert!(app.welcome.is_none());
+    let desk = app.desk.as_ref().unwrap();
+    assert!(desk.pages.contains_key(&desk.route));
+    assert!(desk.news.as_ref().unwrap().visible());
+    if let Some(out) = std::env::var_os("LAB_OUT") {
+        image::RgbaImage::from_raw(1280, 800, host.pixels()).unwrap()
+            .save(PathBuf::from(out).join("upgrade-home.png")).unwrap();
+    }
+    host.step(&mut app, 0.03, &[E::Key(Key::Enter)]);
+    host.settle(&mut app, 0.6);
+    assert!(app.desk.as_ref().unwrap().news.is_none());
+    assert!(updater::News::welcome(dir.clone()).is_none());
+    std::fs::remove_file(dir.join("last-version")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[ignore = "renders sign-in with a simulated pairing code on a GPU"]
+fn login_screens() {
+    let (mut host, mut app) = startup_fixture(760, 540);
     let save = |h: &Headless, name: &str| {
         if let Some(dir) = std::env::var_os("SPOTIRUST_SETUP_SHOTS") {
             image::RgbaImage::from_raw(760, 540, h.pixels())
@@ -113,7 +156,7 @@ fn login_screens() {
     host.step(&mut app, 0.04, &[E::Key(Key::Enter)]);
     host.settle(&mut app, 0.6);
     assert!(app.welcome.as_ref().is_some_and(updater::News::visible));
-    save(&host, "release-0.2.9.png");
+    save(&host, "release-0.2.10.png");
     host.step(&mut app, 0.03, &[E::PointerMoved(vec2(360., 285.))]);
     host.step(&mut app, 0.03, &[E::Scroll(vec2(0., -600.))]);
     host.settle(&mut app, 0.65);

@@ -1479,7 +1479,7 @@ mod tests {
         assert!(!pending_news(&dir, "0.1.3"));
         remember_version(&dir, "0.1.4");
         assert!(!pending_news(&dir, "0.1.4"));
-        remember_version(&dir, "0.2.8");
+        remember_version(&dir, "0.2.9");
         assert!(!News::welcome(dir.clone()).unwrap().welcome);
         fs::remove_dir_all(dir).unwrap();
         let releases: Vec<_> = history().collect();

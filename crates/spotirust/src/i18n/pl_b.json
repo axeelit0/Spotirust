@@ -1,4 +1,5 @@
 {
+ "After an update, release notes now wait for Home to load so you can see your music behind them.": "Po aktualizacji opis zmian pojawi się dopiero po wczytaniu strony głównej. Dzięki temu w tle zobaczysz swoją muzykę.",
  "The playback tabs now sit in the center of the settings panel, even when you resize the window.": "Karty odtwarzania są teraz wyśrodkowane w panelu ustawień, nawet po zmianie rozmiaru okna.",
  "You can now see your music and cover art more clearly behind release notes and update prompts.": "Za informacjami o wersji i powiadomieniami o aktualizacji lepiej widać odtwarzacz i okładkę.",
  "Playback tabs now take up less space. The glass highlight follows the width of each label.": "Karty odtwarzania zajmują mniej miejsca, a szklane podświetlenie dopasowuje się do długości nazwy.",

@@ -1,4 +1,5 @@
 {
+ "After an update, release notes now wait for Home to load so you can see your music behind them.": "Après une mise à jour, les notes de version s’affichent une fois la page d’accueil chargée. Votre musique reste ainsi visible en arrière-plan.",
  "The playback tabs now sit in the center of the settings panel, even when you resize the window.": "Les onglets de lecture restent centrés dans les paramètres, même quand vous redimensionnez la fenêtre.",
  "You can now see your music and cover art more clearly behind release notes and update prompts.": "Le lecteur et la pochette restent bien visibles derrière les notes de version et les messages de mise à jour.",
  "Playback tabs now take up less space. The glass highlight follows the width of each label.": "Les onglets de lecture prennent moins de place. La bulle de sélection s’adapte à la longueur de chaque libellé.",

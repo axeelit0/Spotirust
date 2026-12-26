@@ -1,3 +1,9 @@
+# Spotirust 0.2.10
+
+## What’s new
+
+- After an update, release notes now wait for Home to load so you can see your music behind them.
+
 # Spotirust 0.2.9
 
 ## What’s new
