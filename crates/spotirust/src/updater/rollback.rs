@@ -4,6 +4,11 @@ use super::*;
 // Pin the exact binaries independently of GitHub's mutable release metadata.
 pub(super) const PREVIOUS: &[(&str, u64, &str)] = &[
     (
+        "0.2.11-hotfix",
+        39746048,
+        "240501f49a9ac4cee1abe457d2bec53a991ac8016e3996526b2ce841accc19fd",
+    ),
+    (
         "0.2.11",
         39675392,
         "9304aec962a5ebca8d0a85b979dd45d2b520474be955326b395843aefdb366ce",

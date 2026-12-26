@@ -1,4 +1,5 @@
 {
+ "The improvements from the 0.2.11 hotfix are now available through automatic updates.": "Perbaikan untuk versi 0.2.11 kini tersedia melalui pembaruan otomatis.",
  "Windows now links the player to its Start menu shortcut so it can identify SpotiRust in the media controls.": "Windows kini menghubungkan pemutar dengan pintasan di menu Mulai agar SpotiRust dikenali di kontrol media.",
  "Lyrics now favor sources that agree on timing, even when a less accurate source has more word timestamps.": "Lirik kini dipilih berdasarkan kecocokan waktu antar sumber, meski sumber lain punya lebih banyak penanda waktu per kata.",
  "The window opens while graphics load. A short tour introduces themes, lyrics and AutoMix on first launch.": "Jendela langsung terbuka saat grafis dimuat. Saat pertama kali membuka aplikasi, kamu akan diajak mengenal tema, lirik, dan AutoMix.",

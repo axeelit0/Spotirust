@@ -1,3 +1,9 @@
+# Spotirust 0.2.12
+
+## What’s new
+
+- The improvements from the 0.2.11 hotfix are now available through automatic updates.
+
 # Spotirust 0.2.11-hotfix
 
 ## What’s new

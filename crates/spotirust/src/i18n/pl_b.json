@@ -1,4 +1,5 @@
 {
+ "The improvements from the 0.2.11 hotfix are now available through automatic updates.": "Poprawki do wersji 0.2.11 są już dostępne w automatycznych aktualizacjach.",
  "Windows now links the player to its Start menu shortcut so it can identify SpotiRust in the media controls.": "Windows łączy odtwarzacz ze skrótem w menu Start, aby panel sterowania odtwarzaniem rozpoznawał SpotiRust.",
  "Lyrics now favor sources that agree on timing, even when a less accurate source has more word timestamps.": "Przy wyborze tekstu zgodność czasów między źródłami liczy się teraz bardziej niż liczba słów ze znacznikami czasu.",
  "The window opens while graphics load. A short tour introduces themes, lyrics and AutoMix on first launch.": "Okno otwiera się już podczas ładowania grafiki. Przy pierwszym uruchomieniu poznasz motywy, teksty i AutoMix.",
