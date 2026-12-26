@@ -1,0 +1,181 @@
+# Spotirust 0.2.8
+
+## What’s new
+
+- Playback tabs now take up less space. The glass highlight follows the width of each label.
+- On Windows, Spotirust can now download updates from GitHub automatically. You decide when to restart. You can turn this off in Settings → About.
+
+# Spotirust 0.2.7
+
+## What’s new
+
+- Spotirust now speaks French and Italian. Choose your language in General.
+- Playback now brings together audio, lyrics, the equalizer and AutoMix (beta).
+- Long labels no longer overlap shortcuts in the player menu. The menu fits the text and the keys still work.
+
+# Spotirust 0.2.6
+
+## What’s new
+
+- Automatic lyrics can now fill in censored words from matching lines in other sources while keeping the best timing.
+- Lyrics now follow the timing correction in LRC files. You can also fine-tune one song without affecting the others.
+
+# Spotirust 0.2.5
+
+## What’s new
+
+- AutoMix now listens for the bass to come in when tempos are far apart. With Spleeter, it softens competing drum hits while the melodies overlap.
+- The search bar now stays centered in the window when you expand or collapse the library.
+
+# Spotirust 0.2.4
+
+## What’s new
+
+- AutoMix now blends the instrumental ending with the next intro. With Spleeter ready, you hear the ending instead of the same few seconds on repeat.
+- When tempos differ widely, AutoMix keeps the overlap shorter so the two rhythms clash less.
+- The heart springs back when you release it. Use the arrow on the right of the library to collapse it.
+
+# Spotirust 0.2.3
+
+## What’s new
+
+- AutoMix now brings the next track in gradually. The vocals fade over several beats and the bass changes hands more smoothly, even in echo transitions.
+- When the beats match and the instrumental is ready, both songs start moving toward the new tempo earlier in the mix.
+
+# Spotirust 0.2.2
+
+## What’s new
+
+- You can now reach every Settings tab from one row. Keyboard shortcuts have moved to General.
+- With Librosa installed, AutoMix checks the beat and bass at the end of one song and the start of the next to time the transition.
+- AutoMix now lets longer instrumental phrases play before repeating them and fades vocals out more gradually.
+
+# Spotirust 0.2.1
+
+## What’s new
+
+- You can now switch between music, podcasts and audiobooks right beside the greeting, just above your playlists.
+- Discord was showing Rustify while you listened. SpotiRust now sends its own name with each song.
+- Some transitions still sound abrupt, so we’ve marked AutoMix as beta while we work on smoother mixes.
+- We’ve removed the setup button from Settings until SpotiRust has its own installer.
+
+# Spotirust 0.2.0
+
+## What’s new
+
+- Optional AI vocal separation for AutoMix on Windows
+- Install Spleeter in AutoMix settings to loop the instrumental backing in playback and previews
+
+# Spotirust 0.1.10
+
+## What’s new
+
+- AutoMix now uses longer beat loops and gradual tempo changes
+- Preview the next mix in Settings without losing your place in the song
+
+# Spotirust 0.1.9
+
+## What’s new
+
+- AutoMix now swaps bass on the beat and uses a timed echo to bridge different tempos
+
+# Spotirust 0.1.8
+
+## What’s new
+
+- A larger greeting on Home
+- AutoMix blends songs in your queue or playlist and syncs beats when they match
+- Crossfade has moved to AutoMix in Settings
+
+# Spotirust 0.1.7
+
+## What’s new
+
+- Home greetings change with the time and the music in your shortcuts
+- Playback retries automatically when an audio device reconnects
+- DJ availability is checked using your account country when available
+- Inter is now the interface font on Windows and Linux
+
+# Spotirust 0.1.6
+
+## What’s new
+
+- On Windows, the volume slider follows the curve of your audio output
+- Finer control at low volumes with the same maximum level
+
+# Spotirust 0.1.5
+
+## What’s new
+
+- Eight Home shortcuts in two rows of four on wide screens
+- Smaller rounded covers and circular outlines around the scroll arrows
+- Play buttons appear when you hover over a card
+
+# Spotirust 0.1.4
+
+## What’s new
+
+- The window stays opaque at every setting
+- Adjust how much of the blurred cover shows through in Appearance
+- More of the cover colors show through the glass player
+
+# Spotirust 0.1.3
+
+## What’s new
+
+- Search, filters and profile together at the top of Home
+- Open Devices from the player and fold the library with the app icon
+- Adjust background and control transparency separately
+- A roomier Home, softer player corners and a new look for release notes
+
+# Spotirust 0.1.2
+
+## What’s new
+
+- Choose a lyrics provider or keep automatic selection
+- See when lyrics are missing or a search failed
+- Scroll through previous releases in Settings → About
+
+# Spotirust 0.1.1
+
+## What’s new
+
+- Better Lyrics and optional Spicy Lyrics with your own server key
+- Automatic selection of the best matching synced lyrics
+- More natural word timing when only line timestamps are available
+
+# Spotirust 0.1.0
+
+## What’s new
+
+- Play Spotify and your local music files
+- Shape your sound with the equalizer and effects
+- Follow synced lyrics, even in the mini player
+- Control other devices with Spotify Connect
+
+<!-- End of Spotirust release history -->
+
+# Spotirust 0.1.8
+
+## What’s new
+
+- Localized interface in English, Русский, Polski, Deutsch and Español with a language picker, Custom CSS and theme settings, playlist sorting (title, artist, album, added date, duration and custom order), a localized date-added column in Liked Songs, explicit-content E badges, refined track rows and a drag-reorderable compact queue.
+- Playback and search upgrades: official track relinking for explicit and clean editions while keeping the requested track in the UI, fresher auth-token handling with refresh/retry fixes, streaming-quality selection with lossless fallback, pinned search filters with infinite scroll, deduplicated search history, restored player state and complete loading of long albums.
+- Platform and reliability fixes: the macOS tray build is repaired, Wayland now closes and quits cleanly, Linux returns large temporary decode buffers to the system, Windows gets its taskbar icon and GPU choice fixed, update restarts quit the old copy reliably, and equalizer controls, installer labels and remaining untranslated strings are cleaned up.
+
+## Updating from 0.1.7
+
+Choose **Update Now** when prompted or open **Settings → Check for updates**.
+
+## Downloads
+
+| Platform | Files |
+| --- | --- |
+| Windows x64 | `Spotirust-0.1.8-windows-x86_64-Setup.exe` (installer) or `Spotirust-0.1.8-windows-x86_64.exe` (portable) |
+| macOS 12+ (Apple Silicon and Intel) | `Spotirust-0.1.8-macos-universal.dmg` or `.zip` |
+| Linux x86_64 (glibc 2.39+) | `.deb`, `.rpm`, Arch `.pkg.tar.zst`, AppImage, `.tar.gz`, or the standalone binary |
+| NixOS / Nix | `nix run github:Davidonchik/rustify` or `nix profile install github:Davidonchik/rustify` |
+
+The macOS app is ad-hoc signed. See the [macOS guide](https://github.com/Davidonchik/rustify/blob/v0.1.8/MACOS.md#running-on-a-mac) for first-launch instructions.
+
+[Full changelog](https://github.com/Davidonchik/rustify/compare/v0.1.7...v0.1.8) · [License and third-party resources](https://github.com/Davidonchik/rustify/tree/v0.1.8#license-and-third-party-resources)
