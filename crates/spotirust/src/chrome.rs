@@ -30,6 +30,47 @@ extern "system" {
     ) -> i32;
 }
 
+/// A second launch may have used Win32 ShowWindow directly while winit still
+/// considers the window hidden. Reconcile both states on every tray close.
+#[cfg(windows)]
+pub fn hide_to_tray(w: &Window) {
+    w.set_visible(false);
+    if let Ok(handle) = w.window_handle() {
+        if let RawWindowHandle::Win32(raw) = handle.as_raw() {
+            let hwnd = HWND(raw.hwnd.get() as _);
+            unsafe {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "opens a temporary Windows window"]
+#[allow(deprecated)]
+fn tray_close_after_native_restore() {
+    use rust_glass::winit::{event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows};
+    let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+    let w = event_loop.create_window(Window::default_attributes()
+        .with_title("SpotiRust tray test").with_visible(false)
+        .with_inner_size(rust_glass::winit::dpi::PhysicalSize::new(120, 60))).unwrap();
+    let RawWindowHandle::Win32(raw) = w.window_handle().unwrap().as_raw() else { unreachable!() };
+    let hwnd = HWND(raw.hwnd.get() as _);
+    for native in [false, true, true, false] {
+        if native {
+            unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+        } else {
+            w.set_visible(true);
+        }
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        hide_to_tray(&w);
+        assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+    }
+}
+
 #[cfg(windows)]
 pub fn show_minimized(w: &Window) {
     if let Ok(handle) = w.window_handle() {

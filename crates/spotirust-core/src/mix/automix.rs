@@ -12,10 +12,8 @@ pub fn cached_beats(uri: &str, duration_ms: u64, intro: bool) -> Option<Grid> {
         let (_, file) = crate::AudioCache::default_dir().open(uri)?;
         StreamDecoder::cached(file).ok()?
     };
-    Some(Grid {
-        beats: audio.edge_beats(duration_ms, intro).unwrap_or_default(),
-        wave: vec![],
-    })
+    let (beats, wave) = audio.edge_rhythm(duration_ms, intro).unwrap_or_default();
+    Some(Grid { beats, wave })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +62,7 @@ struct Phrase {
     at: u64,
     length: u64,
     meter: usize,
+    jitter_ms: f64,
 }
 
 /// Require a steady pulse throughout the actual overlap. A whole-song BPM
@@ -95,8 +94,10 @@ fn phrase(song: &Song, edge: u64, intro: bool, bars: usize) -> Option<Phrase> {
     if !(2..=8).contains(&meter) || count != meter * bars || !(200.0..=1_200.0).contains(&period) {
         return None;
     }
+    let mut squared_error = 0.;
     for (i, &(time, downbeat)) in beats[start..=end].iter().enumerate() {
         let expected = at as f64 + i as f64 * period;
+        squared_error += (time as f64 - expected).powi(2);
         if downbeat != (i % meter == 0) || (time as f64 - expected).abs() > 55. {
             return None;
         }
@@ -110,9 +111,19 @@ fn phrase(song: &Song, edge: u64, intro: bool, bars: usize) -> Option<Phrase> {
         at -= back * length / bars as u64;
         if at.abs_diff(edge) > 2_500 { return None; }
     }
-    Some(Phrase { at, length, meter })
+    let jitter_ms = (squared_error / (count + 1) as f64).sqrt();
+    Some(Phrase { at, length, meter, jitter_ms })
 }
 
+impl Grid {
+    /// Count only complete, steady bars near the edge that will actually play.
+    pub fn supports_mix_edge(&self, duration_ms: u64, intro: bool) -> bool {
+        if self.beats.len() < 9 || duration_ms < 250 { return false; }
+        let song = Song { duration_ms, grid: Some(self), bpm: 0. };
+        let trim = silence(&song, intro);
+        phrase(&song, if intro { trim } else { duration_ms - trim }, intro, 2).is_some()
+    }
+}
 /// Average low-band level for one section of the overlap. Values are
 /// normalized per track, so compare sections of the same track only.
 fn bass(song: &Song, section: Phrase, quarter: u64) -> Option<f32> {
@@ -184,49 +195,63 @@ fn echo_handoff(
     limit: u64,
 ) -> Option<Blend> {
     let left = phrase(a, outro, false, 2)?;
-    // Keep incompatible drum patterns apart. Pivot after a short lead-in.
-    let target = match length {
-        MixLength::Short => 1,
-        MixLength::Balanced => 2,
-        MixLength::Long => 4,
+    // Start the overlap earlier by whole bars. Keep the final downbeat
+    // fixed and fall back to shorter spans when a track has little room.
+    let (target, tail_bars) = match length {
+        MixLength::Short => (2, 2),
+        MixLength::Balanced => (3, 3),
+        MixLength::Long => (4, 4),
     };
-    let tail = if length == MixLength::Short {
-        left.length / 2
-    } else {
-        left.length
-    };
-    let (right, bars) = [8, 4, 2, 1]
-        .into_iter()
-        .filter(|&n| n <= target)
-        .find_map(|bars| {
+    let (right, bars, tail) = (1..=tail_bars).rev().find_map(|n| {
+        let tail = left.length * n / 2;
+        (1..=target).rev().find_map(|bars| {
             let right = phrase(b, intro, true, bars)?;
-            (right.at + right.length + tail <= intro + limit).then_some((right, bars))
-        })?;
+            (right.at + right.length + tail <= intro + limit
+                && right.at + right.length + tail <= left.at + left.length + intro)
+                .then_some((right, bars, tail))
+        })
+    })?;
     let beat = right.length / (bars * right.meter) as u64;
     if !(220..=1_000).contains(&beat) {
         return None;
     }
     let pivot = rhythm_entry(b, right, bars, intro, tail);
-    let lead = pivot.checked_sub(intro)?;
-    let drop = left.at + left.length - tail;
-    let length_ms = lead + tail;
-    if length_ms > limit || lead < beat || tail < beat {
+    let source_lead = pivot.checked_sub(intro)?;
+    let end = left.at + left.length;
+    if source_lead + tail > limit || source_lead < beat || tail < beat {
         return None;
     }
+    // No safe common phrase, even at half or double time. Align one strong
+    // beat and leave both recordings at their original tempo.
     Some(Blend {
-        leave_ms: drop.checked_sub(lead)?,
+        leave_ms: end.checked_sub(tail + source_lead)?,
         enter_ms: intro,
-        length_ms,
+        length_ms: source_lead + tail,
         speed: 1.,
         eq: EqBlend::BassSwap,
         echo_ms: beat as u32,
-        echo_handoff_ms: lead as u32,
-        echo_amount: 0.13,
-        echo_feedback: 0.22,
+        echo_handoff_ms: source_lead as u32,
+        outgoing_beat_ms: (left.length as f64 / (2 * left.meter) as f64).round() as u32,
+        echo_amount: 0.17,
+        echo_feedback: 0.30,
         ..Blend::default()
     })
 }
 
+// Avoid centering a long overlay on a breakdown in both tracks. The bins
+// are normalized per track, so only compare the middle with its own flanks.
+fn breakdown(song: &Song, section: Phrase) -> bool {
+    let Some(wave) = song.grid.map(|grid| &grid.wave).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let bin = |q| ((section.at + section.length * q / 4) * wave.len() as u64 / song.duration_ms) as usize;
+    let energy = |a, b| {
+        let part = wave.get(bin(a)..bin(b))?;
+        (part.len() >= 4).then(|| part.iter().map(|v| *v.iter().max().unwrap() as f32).sum::<f32>() / part.len() as f32)
+    };
+    matches!((energy(0, 1), energy(1, 3), energy(3, 4)), (Some(x), Some(y), Some(z))
+        if x.max(z) > 45. && y < x.max(z) * 0.3)
+}
 /// Align complete bars, including half/double time. The incoming deck starts
 /// locked to the old beat, then both decks move towards the new tempo.
 pub fn automix(a: &Song, b: &Song, length: MixLength) -> Option<Blend> {
@@ -237,7 +262,9 @@ pub fn automix(a: &Song, b: &Song, length: MixLength) -> Option<Blend> {
     let outro = a.duration_ms - silence(a, false);
     let intro = silence(b, true);
     let (preferred, max_ms, fade_ms) = length.limits();
-    for bars in [16, 8, 4, 2].into_iter().filter(|&n| n <= preferred) {
+    let mut best = None;
+    let mut best_cost = f64::INFINITY;
+    for bars in [16, 8, 4, 2, 1].into_iter().filter(|&n| n <= preferred) {
         let Some(left) = phrase(a, outro, false, bars) else {
             continue;
         };
@@ -245,17 +272,36 @@ pub fn automix(a: &Song, b: &Song, length: MixLength) -> Option<Blend> {
             continue;
         }
         for incoming in [bars, bars * 2, bars / 2] {
+            if incoming == 0 { continue; }
             let Some(right) = phrase(b, intro, true, incoming) else {
                 continue;
             };
             let speed = right.length as f32 / left.length as f32;
-            if right.meter == left.meter && (0.9..=1.1).contains(&speed) {
+            if right.meter == left.meter && (0.8..=1.25).contains(&speed) {
+                // A short, steady phrase can sync at the same rates previously
+                // reserved for echo. Keep the full outgoing audio at native pitch.
+                let wide = !(0.9..=1.1).contains(&speed);
+                let direct = wide || bars == 1;
+                if direct && (left.jitter_ms.max(right.jitter_ms) > 15.
+                    || left.length > 10_000 || right.at.abs_diff(intro) > 2500) {
+                    continue;
+                }
+                // Keep longer phrases unless halving the overlap saves about
+                // 15 ms of timing error. Compare both grids on the output clock.
+                let cost = left.jitter_ms.hypot(right.jitter_ms / speed as f64)
+                    + 15. * (preferred / bars).ilog2() as f64
+                    + 100. * (speed as f64 - 1.).abs()
+                    + if breakdown(a, left) && breakdown(b, right) { 24. } else { 0. };
+                if cost >= best_cost {
+                    continue;
+                }
+                best_cost = cost;
                 let eq = if bars % 4 == 0 && incoming % 4 == 0 {
                     bass_swap(a, b, left, right)
                 } else {
                     EqBlend::BassSwap
                 };
-                return Some(Blend {
+                best = Some(Blend {
                     leave_ms: left.at,
                     enter_ms: right.at,
                     length_ms: left.length,
@@ -265,9 +311,10 @@ pub fn automix(a: &Song, b: &Song, length: MixLength) -> Option<Blend> {
                     } else {
                         speed
                     },
-                    // Repeat a longer musical phrase once, before the tempo glide.
-                    loop_ms: (left.length / 2) as u32,
-                    glide_ms: (left.length / 2) as u32,
+                    // With no loop, release the lock after the last shared beat.
+                    loop_ms: if direct { 0 } else { (left.length / 2) as u32 },
+                    glide_ms: if direct { left.length.clamp(2000, 5000) as u32 }
+                        else { (left.length / 2) as u32 },
                     eq,
                     // Sweep the old deck out after the low end has changed hands.
                     filter: if eq == EqBlend::BassSwapAtEnd {
@@ -281,6 +328,9 @@ pub fn automix(a: &Song, b: &Song, length: MixLength) -> Option<Blend> {
         }
     }
 
+    if best.is_some() {
+        return best;
+    }
     if let Some(blend) = echo_handoff(a, b, outro, intro, length, limit.min(max_ms)) {
         return Some(blend);
     }
@@ -318,6 +368,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn confidence_depends_on_actual_edge_and_phase() {
+        let mut g = grid(500);
+        assert!(g.supports_mix_edge(120000, true) && g.supports_mix_edge(120000, false));
+        g.beats[2].0 += 120;
+        assert!(!g.supports_mix_edge(120000, true));
+        assert!(g.supports_mix_edge(120000, false));
+        g.beats.truncate(100);
+        assert!(!g.supports_mix_edge(120000, false));
+    }
+    #[test]
+    fn avoids_overlapping_two_breakdowns() {
+        let mut a = grid(500);
+        let mut b = grid(500);
+        a.wave = vec![[110; 3]; 1200];
+        b.wave = a.wave.clone();
+        let bars = |a: &Grid, b: &Grid| automix(&song(Some(a)), &song(Some(b)), MixLength::Balanced).unwrap().bars;
+        a.wave[1080..1160].fill([12; 3]);
+        assert_eq!(bars(&a, &b), 8);
+        b.wave[40..120].fill([12; 3]);
+        assert_eq!(bars(&a, &b), 4);
+    }
+    #[test]
+    fn prefers_a_tighter_overlap_but_tolerates_small_jitter() {
+        let a = grid(500);
+        for (error, expected) in [(7, 8), (45, 4)] {
+            let mut b = grid(500);
+            for beat in &mut b.beats[20..28] {
+                beat.0 += error;
+            }
+            let mix = automix(&song(Some(&a)), &song(Some(&b)), MixLength::Balanced).unwrap();
+            assert_eq!(mix.bars, expected);
+            assert_eq!(mix.leave_ms + mix.length_ms, 120_000);
+        }
+    }
     #[test]
     fn aligns_downbeats_and_swaps_bass() {
         let a = grid(500);
@@ -378,24 +463,63 @@ mod tests {
         assert_eq!((mix.leave_ms + u64::from(mix.echo_handoff_ms)) % 1600, 0);
         b.wave.fill([120, 100, 30]);
         let drums = automix(&song(Some(&a)), &song(Some(&b)), MixLength::Long).unwrap();
-        assert_eq!(drums.echo_handoff_ms, 4320);
+        assert_eq!(drums.echo_handoff_ms, 6480);
         assert!(drums.length_ms < mix.length_ms);
     }
 
     #[test]
-    fn distant_tempos_meet_on_one_downbeat_without_pitch_change() {
+    fn stable_pairs_sync_before_echo_at_every_length() {
+        for (old, new, speed) in [(500, 400, 0.8), (500, 625, 1.25),
+            (500, 820, 0.82), (820, 500, 1.2195122)] {
+            let (a, b) = (grid(old), grid(new));
+            for length in MixLength::ALL {
+                let plan = automix(&song(Some(&a)), &song(Some(&b)), length).unwrap();
+                assert!(plan.bars > 0 && plan.glide_ms > 0);
+                assert_eq!((plan.echo_handoff_ms, plan.echo_ms, plan.loop_ms), (0, 0, 0));
+                assert!((plan.speed - speed).abs() < 0.001);
+                assert!((plan.incoming_ms() / (new * 4) as f64).fract().min(
+                    1. - (plan.incoming_ms() / (new * 4) as f64).fract()) < 0.0001);
+            }
+        }
+    }
+
+    #[test]
+    fn one_clean_bar_is_better_than_echo() {
         let a = grid(500);
-        let b = grid(625);
-        for length in MixLength::ALL {
-            let mix = automix(&song(Some(&a)), &song(Some(&b)), length).unwrap();
-            let pivot = u64::from(mix.echo_handoff_ms);
-            assert_eq!(mix.loop_ms, 0);
-            assert!(mix.length_ms <= 14_000);
-            assert_eq!(mix.echo_ms, 625);
-            assert_eq!(mix.speed, 1.);
-            assert_eq!((mix.leave_ms + pivot) % 2000, 0);
-            assert_eq!((mix.enter_ms + pivot) % 2500, 0);
-            assert_eq!(mix.leave_ms + mix.length_ms, 120_000);
+        let mut b = grid(600);
+        b.beats.truncate(5);
+        let plan = automix(&song(Some(&a)), &song(Some(&b)), MixLength::Balanced).unwrap();
+        assert_eq!((plan.bars, plan.echo_handoff_ms, plan.length_ms), (1, 0, 2000));
+    }
+
+    #[test]
+    fn echo_extends_both_sides_in_whole_bars_and_respects_the_limit() {
+        let (a, b) = (grid(500), grid(660));
+        let (a, b) = (song(Some(&a)), song(Some(&b)));
+        for (length, bars) in MixLength::ALL.into_iter().zip([2, 3, 4]) {
+            let mix = automix(&a, &b, length).unwrap();
+            assert_eq!(mix.length_ms - u64::from(mix.echo_handoff_ms), bars * 2000);
+            assert_eq!(mix.leave_ms + mix.length_ms, a.duration_ms);
+            assert!(mix.echo_handoff_ms >= 5280);
+        }
+        let short = echo_handoff(&a, &b, a.duration_ms, 0, MixLength::Long, 4700).unwrap();
+        assert_eq!(short.length_ms, 4640);
+    }
+
+    #[test]
+    fn echo_only_for_tempos_that_cannot_lock() {
+        let a = grid(500);
+        for period in [375, 660, 700] {
+            let b = grid(period);
+            for length in MixLength::ALL {
+                let mix = automix(&song(Some(&a)), &song(Some(&b)), length).unwrap();
+                assert_eq!((mix.bars, mix.speed, mix.glide_ms), (0, 1., 0));
+                assert!(mix.echo_handoff_ms > 0);
+                assert_eq!(mix.outgoing_beat_ms, 500);
+                assert_eq!(mix.echo_ms, period);
+                assert_eq!((mix.leave_ms + u64::from(mix.echo_handoff_ms)) % 2000, 0);
+                assert_eq!(mix.intro_pivot_ms() % (period * 4), 0);
+            }
         }
     }
 

@@ -48,7 +48,7 @@ pub(crate) struct GShapeInst {
     pub half: [f32; 2],
     pub radius: [f32; 2],
     pub power: f32,
-    pub pad: f32,
+    pub transparency: f32,
     pub tint: [f32; 4],
 }
 
@@ -143,7 +143,6 @@ pub(crate) struct DrawData {
 
 #[derive(Default)]
 pub(crate) struct Paint {
-    pub background_layer: Option<usize>,
     pub controls: f32,
     pub ppp: f32,
     pub layers: Vec<LayerList>,
@@ -159,7 +158,6 @@ pub(crate) struct Paint {
 impl Paint {
     pub fn begin(&mut self, ppp: f32) {
         self.ppp = ppp;
-        self.background_layer = None;
         self.controls = 0.;
         for l in &mut self.layers {
             l.shapes.clear();
@@ -344,15 +342,9 @@ impl Painter<'_> {
         self.mask = old;
     }
 
-    // Keep icons, covers, text, small indicators and the page background intact.
-    fn face_alpha(&self, rect: Rect) -> f32 {
-        if self.paint.controls == 0. || Some(self.layer) == self.paint.background_layer
-            || rect.width().min(rect.height()) < 12. { 1. } else { 1. - self.paint.controls }
-    }
-
     /// Fills a rectangle.
     pub fn fill(&mut self, rect: Rect, corner: impl Into<Corner>, color: Color) {
-        let mut s = self.base(rect, color.fade(self.face_alpha(rect)));
+        let mut s = self.base(rect, color);
         self.round(&mut s, rect, corner.into());
         self.push(s, ANY_IMAGE);
     }
@@ -368,10 +360,9 @@ impl Painter<'_> {
         end: Color,
         direction: Vec2,
     ) {
-        let opacity = self.face_alpha(rect);
-        let mut s = self.base(rect, start.fade(opacity));
+        let mut s = self.base(rect, start);
         self.round(&mut s, rect, corner.into());
-        s.color2 = end.fade(self.opacity * opacity).to_array();
+        s.color2 = end.fade(self.opacity).to_array();
         s.uv = [direction.x, direction.y, 0.0, 0.0];
         self.push(s, ANY_IMAGE);
     }
@@ -681,11 +672,23 @@ impl Painter<'_> {
     /// Paints a glass element. It bends and blurs everything painted before
     /// it, on this layer and below.
     pub fn glass(&mut self, g: &Glass) {
+        self.draw_glass(g, 0., false);
+    }
+
+    pub(crate) fn control_glass(&mut self, g: &Glass, keep_frost: bool) {
+        self.draw_glass(g, self.paint.controls * g.material.glass_tint_response, keep_frost);
+    }
+
+    fn draw_glass(&mut self, g: &Glass, amount: f32, keep_frost: bool) {
         if self.hidden || g.presence <= 0.001 || g.shapes.is_empty() || self.opacity <= 0.001 {
             return;
         }
         if let Some(face) = self.paint.flat {
-            return self.flat_glass(g, face);
+            let old = self.opacity;
+            self.opacity *= 1. - amount;
+            self.flat_glass(g, face);
+            self.opacity = old;
+            return;
         }
         let s = self.paint.ppp;
         let m: &Material = &g.material;
@@ -697,7 +700,7 @@ impl Painter<'_> {
                 let lens = m.glass_tint_response < 0.1 || m.blur <= 0.01;
                 let opacity = if lens { 0.10 } else if self.paint.reduce_transparency { 1.0 } else { 0.80 };
                 let tint = sh.tint.or(m.tint).unwrap_or(base.alpha(opacity));
-                self.fill(sh.rect, sh.corner, tint.fade(g.presence));
+                self.fill(sh.rect, sh.corner, tint.fade(g.presence * (1. - amount)));
                 self.stroke(sh.rect, sh.corner, 1.0, Color::white(0.25*g.presence));
             }
             return;
@@ -708,10 +711,10 @@ impl Painter<'_> {
         let frost = ((setting - preset) / (1.0 - preset)).max(0.0) * m.glass_tint_response;
         let clear = ((preset - setting) / preset).max(0.0) * m.glass_tint_response;
         let solid_ui = if self.paint.reduce_transparency { m.glass_tint_response } else { 0.0 };
-        // Keep the backdrop frosted when the user makes the glass clearer.
-        // Only the panel's own entrance/exit animation should fade its blur.
+        // The player keeps its backdrop blur even when its tint is faint.
         let visibility = g.presence * self.opacity;
-        let presence = visibility * (1. - self.paint.controls * m.glass_tint_response);
+        let presence = if keep_frost { visibility * (1. - amount) } else { visibility };
+        let transparency = if keep_frost { 0. } else { amount };
         let start = self.paint.data.gshapes.len() as u32;
         let mut min_half = f32::MAX;
         for sh in &g.shapes {
@@ -727,7 +730,7 @@ impl Painter<'_> {
                 half: [size.x * 0.5 * s, size.y * 0.5 * s],
                 radius: [rad.x * s, rad.y * s],
                 power: n,
-                pad: 0.0,
+                transparency,
                 tint: tint.to_array(),
             });
         }

@@ -1,8 +1,7 @@
 //! Popups and tooltips. A popup grows out of the control that opened it.
 
-use crate::animation::{POINTS, Spring, SpringRect, Tuning};
 use crate::context::{Context, Id, Order, Response, Sense};
-use crate::geometry::{Rect, Vec2, lerp, smoothstep, vec2};
+use crate::geometry::{Rect, Vec2, smoothstep, vec2};
 use crate::input::Key;
 use crate::material::{Corner, Glass, Material};
 use crate::paint::Painter;
@@ -11,11 +10,9 @@ use crate::ui::Ui;
 
 #[derive(Clone, Copy, Default)]
 struct PopupState {
-    shape: SpringRect,
-    t: Spring,
+    phase: f32,
     size: Vec2,
     live: bool,
-    anchor: Vec2,
     /// Frame in which it opened, so the opening click does not close it.
     born: u64,
 }
@@ -23,7 +20,7 @@ struct PopupState {
 /// How far a popup has formed, 0 to 1. The anchor fades out with it.
 pub fn popup_progress(ctx: &mut Context, id: Id) -> f32 {
     let s: PopupState = ctx.get(id.with("popup"));
-    if s.live { s.t.value.clamp(0.0, 1.0) } else { 0.0 }
+    if s.live { smoothstep(0., 1., s.phase) } else { 0.0 }
 }
 
 /// Glass bubble that grows out of `anchor` while [`Context::popup_open`] is set
@@ -43,51 +40,43 @@ pub fn popup_at(ctx: &mut Context, id: Id, anchor: Rect, at: Option<Vec2>, width
     }
     if open && !s.live {
         s = PopupState {
-            shape: SpringRect::new(anchor),
-            t: Spring::new(0.0),
+            phase: 0.,
             size: s.size,
             live: true,
-            anchor: anchor.min,
             born: ctx.frame,
         };
     }
-    // Stay glued to an anchor that scrolls or moves with its window.
-    let carried = anchor.min - s.anchor;
-    s.anchor = anchor.min;
-    s.shape.center.x.value += carried.x;
-    s.shape.center.y.value += carried.y;
-    let dt = ctx.dt;
+    // Measure on the first frame. Keep the final width even when the caller
+    // stops measuring its labels immediately after the user dismisses it.
     let size = if s.size == Vec2::ZERO { vec2(width, 60.0) } else { s.size };
     let full = match at {
         Some(at) => Rect::from_min_size(at, size).clamp_inside(ctx.screen.shrink(8.0)),
         None => place(anchor, size, ctx.screen),
     };
-    let target = if open { full } else { anchor };
-    let (pt, st) = if open {
-        (ctx.tuning(Tuning::new(0.36, 0.80)), ctx.tuning(Tuning::new(0.40, 0.72)))
-    } else {
-        (ctx.tuning(Tuning::new(0.30, 0.95)), ctx.tuning(Tuning::new(0.30, 0.95)))
-    };
-    let mut moving = s.shape.step_within(target, pt, st, dt, POINTS);
-    moving |= s.t.step(open as u32 as f32, ctx.tuning(Tuning::new(if open { 0.30 } else { 0.24 }, 1.0)), dt);
-    // A closing popup is gone once it has faded out, even if its shape is
-    // still a fraction of a point from the anchor.
-    if !open && (!moving || s.t.value < 0.01) {
+    // A single reversible timeline drives geometry, opacity and focus.
+    if ctx.theme.reduce_motion {
+        s.phase = if open { 1. } else { 0. };
+    } else if ctx.frame != s.born {
+        let step = ctx.dt / 0.29;
+        s.phase = (s.phase + if open { step } else { -step }).clamp(0., 1.);
+    }
+    if !open && s.phase <= 0. {
         s.live = false;
         ctx.set(key, s);
         ctx.request_repaint();
         return;
     }
-    if moving {
+    if !open || s.phase < 1. {
         ctx.request_repaint();
     }
-    let t = s.t.value.clamp(0.0, 1.0);
-    let shape = s.shape.rect();
+    let t = smoothstep(0., 1., s.phase);
+    let dot = Rect::from_center_size(anchor.center(), vec2(6., 6.));
+    let shape = dot.lerp(&full, t);
     let layer = ctx.layer(key, Order::Popup);
     ctx.interact(key.with("block"), shape, Rect::EVERYTHING, layer, Sense::Hover);
 
     let m = ctx.theme.regular.lerp(&ctx.theme.thick, t);
-    let radius = lerp(anchor.height() * 0.5, 22.0, t).min(shape.height() * 0.5);
+    let radius = 22.0_f32.min(shape.height().min(shape.width()) * 0.5);
     // The bubble fades in and out over the same stretch in which the
     // control that opened it fades the other way, so the two cross over
     // instead of the bubble lingering on top.
@@ -97,21 +86,22 @@ pub fn popup_at(ctx: &mut Context, id: Id, anchor: Rect, at: Option<Vec2>, width
     ctx.painter(layer, Rect::EVERYTHING).glass(&g);
 
     // Content is laid out at full size and revealed as the bubble opens.
-    let show = smoothstep(0.30, 0.85, t);
+    let show = smoothstep(0.36, 0.96, t);
     let mut used = size;
     if open || show > 0.01 {
         let clip = shape.shrink(1.0);
-        let offset = (shape.center() - full.center()) * 0.6;
+        let offset = (shape.center() - full.center()) * 0.85;
         let r = full.translate(offset);
         let mut ui =
             Ui::new(ctx, layer, key, Rect { min: r.min + vec2(8.0, 8.0), max: r.max - vec2(8.0, 8.0) });
         ui.max_rect.max.y = 1.0e5;
         ui.clip = clip;
-        ui.opacity = show;
+        ui.enabled = open;
+        ui.opacity = if open { show } else { show / 0.4 };
         ui.surface = a.surface();
         ui.spacing = 2.0;
         f(&mut ui);
-        used = vec2(width, ui.used().height() + 16.0);
+        if open { used = vec2(width, ui.used().height() + 16.0); }
     }
     // The content comes into focus as the bubble opens. The blur fades with
     // the bubble, so it never outlasts it.

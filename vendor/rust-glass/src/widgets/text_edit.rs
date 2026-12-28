@@ -23,6 +23,7 @@ pub struct TextEdit<'a> {
     rows: usize,
     width: Option<f32>,
     clear_button: bool,
+    adjustable: bool,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -139,7 +140,12 @@ fn next_word(s: &str, i: usize) -> usize {
 impl<'a> TextEdit<'a> {
     /// Creates a one line field that edits `text`.
     pub fn new(text: &'a mut String) -> Self {
-        Self { text, hint: "", icon: None, password: false, rows: 1, width: None, clear_button: false }
+        Self { text, hint: "", icon: None, password: false, rows: 1, width: None, clear_button: false, adjustable: false }
+    }
+    /// Apply the user's control transparency to the field background.
+    pub fn adjustable(mut self) -> Self {
+        self.adjustable = true;
+        self
     }
     /// Shows `hint` while the field is empty.
     pub fn hint(mut self, hint: &'a str) -> Self {
@@ -398,13 +404,14 @@ impl Widget for TextEdit<'_> {
         let mut s = ui.surface;
         if ui.surface.is_glass() {
             let c = s.fill_color();
-            ui.painter().fill(r.rect, corner, c.fade(1.0 + 0.4 * hov));
+            let alpha = if self.adjustable { 1. - ui.ctx.paint.controls } else { 1. };
+            ui.painter().fill(r.rect, corner, c.fade(alpha * (1.0 + 0.4 * hov)));
         } else {
             let mut m = ui.ctx.theme.regular;
             m.blur = m.blur.max(4.0);
             let mut g = Glass::new(r.rect, corner, m);
             s = ui.ctx.prepare_glass(id, &mut g, !multi).surface();
-            ui.painter().glass(&g);
+            if self.adjustable { ui.painter().control_glass(&g, false); } else { ui.painter().glass(&g); }
         }
         let off = if multi { vec2(0.0, e.scroll) } else { vec2(e.scroll, 0.0) };
         let origin = inner.min - off;

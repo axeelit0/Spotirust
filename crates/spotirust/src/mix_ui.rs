@@ -205,11 +205,6 @@ impl Desk {
             e.expanded = false;
             self.go(Route::item(&e.list));
         }
-        if room >= l.size.x + 46. {
-            let badge = rect(r.right() + 8., r.center().y - 8., 36., 16.);
-            ui.painter().fill(badge, 4., Color::hex(GREEN));
-            center(ui, badge, tr("Beta"), 11., Weight::Bold, Color::BLACK);
-        }
         action
     }
 

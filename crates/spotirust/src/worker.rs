@@ -28,6 +28,7 @@ pub enum Event {
     Account(String, String),
     Saved(String, u64, bool),
     Page(Route, u64, Result<Arc<Page>, &'static str>),
+    Preview(Route, u64, usize, Arc<Page>),
     /// `Err(true)` if the server does not have the picture. The bool is true
     /// when the bytes came from a local/disk cache and should show without a fade.
     Art(String, Result<(u32, u32, Vec<u8>, u32, Vec<u8>), bool>, bool),
@@ -213,8 +214,7 @@ impl Jobs {
             Route::Lyrics(u) => Page::Lyrics(lyrics::load_lyrics(api, u).await?),
         })
     }
-    /// `full` keeps up to 1280 pixels instead of [`COVER_PX`].
-    pub fn image(&self, url: String, avatar: bool, full: bool) {
+    pub fn image(&self, url: String, avatar: bool, most: u32, wake: Option<rust_glass::Waker>) {
         fn local_cover_bytes(url: &str) -> Option<Vec<u8>> {
             use std::path::Component;
             let raw = url.strip_prefix("spotirust-cover:")?;
@@ -233,21 +233,18 @@ impl Jobs {
             std::fs::read(&path).ok()
         }
         let j = self.clone();
+        let glass = !css::spotify();
         tokio::spawn(async move {
-            // The profile photo has its own slot, even while Home is fetching covers.
-            let _slot = if avatar {
-                None
-            } else {
-                let Ok(slot) = j.limit.acquire().await else {
-                    return;
-                };
-                Some(slot)
-            };
-            let (data, gone, cached) = if let Some(bytes) = local_cover_bytes(&url) {
-                (Some(bytes), false, true)
-            } else if let Some(bytes) = cover_cache::load(&url) {
+            static DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            let key = url.clone();
+            let local = tokio::task::spawn_blocking(move || {
+                local_cover_bytes(&key).or_else(|| cover_cache::load(&key))
+            }).await.ok().flatten();
+            let (data, gone, cached) = if let Some(bytes) = local {
                 (Some(bytes), false, true)
             } else {
+                // Only downloads share the network queue.
+                let _slot = if avatar { None } else { j.limit.acquire().await.ok() };
                 let data = tokio::time::timeout(
                     Duration::from_secs(14),
                     j.api
@@ -263,12 +260,15 @@ impl Jobs {
                 let data = data.or_else(|| lab::fixture::image(&url));
                 (data, gone, false)
             };
+            let Ok(slot) = DECODES.acquire().await else { return };
             let img = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
                 let data = data?;
                 let img = image::load_from_memory(&data).ok()?;
                 drop(data);
-                let avg = img.thumbnail_exact(1, 1).to_rgb8().get_pixel(0, 0).0;
-                let mut backdrop = img.thumbnail_exact(80, 80).blur(3.2).to_rgba8().into_raw();
+                let thumb = img.thumbnail_exact(80, 80);
+                let avg = thumb.thumbnail_exact(1, 1).to_rgb8().get_pixel(0, 0).0;
+                let mut backdrop = if glass { thumb.blur(3.2).into_rgba8().into_raw() } else { vec![0; 4] };
                 // Lift dark covers and preserve the original hue under the contrast scrim.
                 for px in backdrop.chunks_exact_mut(4) {
                     let l = (px[0] as f32 + px[1] as f32 + px[2] as f32) / 3.;
@@ -276,10 +276,9 @@ impl Jobs {
                         *c = (l * 1.12 + (*c as f32 - l) * 1.62).clamp(0., 255.) as u8
                     }
                 }
-                // The big player at a scale of 2. Larger originals only cost memory.
-                let most = if full { 1280 } else { COVER_PX };
                 let img = if img.width().max(img.height()) > most {
-                    img.resize(most, most, image::imageops::FilterType::Lanczos3)
+                    let filter = if most <= 256 { image::imageops::FilterType::Triangle } else { image::imageops::FilterType::Lanczos3 };
+                    img.resize(most, most, filter)
                 } else {
                     img
                 };
@@ -295,6 +294,7 @@ impl Jobs {
             .ok()
             .flatten();
             j.send(Event::Art(url, img.ok_or(gone), cached));
+            if let Some(w) = wake { w.wake(); }
         });
     }
     pub fn tempos(&self, uris: Vec<String>, tx: mpsc::Sender<mixer::Loaded>) {
@@ -389,6 +389,7 @@ impl Jobs {
                 }
                 if clear {
                     cover_cache::clear()?;
+                    startup_cache::clear();
                 } else if let Ok(cover_bytes) = cover_cache::bytes() {
                     bytes = bytes.saturating_add(cover_bytes);
                 }

@@ -236,6 +236,19 @@ impl Desk {
             limit: Arc::new(tokio::sync::Semaphore::new(6)),
             tracks: Default::default(),
         };
+        // Read previews in parallel with player and download setup.
+        if !account.is_empty() && !cfg!(test) {
+            let language = i18n::current().index();
+            let generation = startup_cache::generation();
+            for r in [Route::home(), Route::library(), Route::Profile] {
+                let jobs = jobs.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(page) = startup_cache::load(&jobs.user, language, &r) {
+                        jobs.send(Event::Preview(r, generation, language, Arc::new(page)));
+                    }
+                });
+            }
+        }
         let cache = AudioCache::new(
             AudioCache::default_dir().dir(),
             prefs.audio_cache_limit_mb.clamp(64, 16384) * 1024 * 1024,
@@ -295,6 +308,8 @@ impl Desk {
             route: Route::home(),
             pages: Pages::new(),
             loading: HashMap::new(),
+            home_preview: false,
+            avatar_preview: ImageSet::default(),
             errors: HashMap::new(),
             serial: 0,
             likes: HashSet::new(),
@@ -614,9 +629,12 @@ impl Desk {
         ) {
             self.v.prev_route = Some(old_route.clone());
             self.v.prev_page = old_page;
+            self.v.prev_order = std::mem::take(&mut self.v.playlist_order);
         } else {
             self.v.prev_route = None;
             self.v.prev_page = None;
+            self.v.prev_order = Default::default();
+            self.v.playlist_order = Default::default();
         }
         if !matches!(transition, Transition::Morph) {
             self.v.cover_morph = None;
@@ -1631,7 +1649,9 @@ impl Desk {
             Quality::Reduced
         };
         ctx.theme.reduce_motion = self.extra.reduce;
-        for _ in 0..10 {
+        // Drain the first screen's cached thumbnails together on the software renderer.
+        let batch = if ctx.software_renderer() { 24 } else { 10 };
+        for _ in 0..batch {
             let Ok(evt) = self.rx.try_recv() else { break };
             match evt {
                 Event::Outputs(list) => self.v.outputs = Some(list),
@@ -1675,6 +1695,29 @@ impl Desk {
                     }
                     ctx.request_repaint();
                 }
+                Event::Preview(r, generation, language, mut page) => {
+                    if !self.loading.contains_key(&r) || self.pages.contains_key(&r)
+                        || generation != startup_cache::generation() || language != i18n::current().index()
+                    {
+                        continue;
+                    }
+                    if let Page::Profile(p) = page.as_ref() {
+                        self.avatar_preview = p.avatar.clone();
+                        self.art.preload_avatar(ctx, &self.jobs, &p.avatar, self.extra.artwork);
+                        continue;
+                    }
+                    if !self.extra.playlist_covers.is_empty() {
+                        apply_playlist_covers(Arc::make_mut(&mut page), &self.extra.playlist_covers);
+                    }
+                    if r == Route::home() {
+                        self.home_preview = true;
+                        if r == self.route {
+                            self.v.loading_since = None;
+                        }
+                    }
+                    self.pages.insert(r, page);
+                    ctx.request_repaint();
+                }
                 Event::Page(r, id, result) => {
                     if self.loading.get(&r) != Some(&id) {
                         continue;
@@ -1682,7 +1725,8 @@ impl Desk {
                     self.loading.remove(&r);
                     match result {
                         Ok(p) => {
-                            if r == self.route && self.pages.contains_key(&r) && matches!(r, Route::Home(_)) {
+                            let replace_preview = r == Route::home() && std::mem::take(&mut self.home_preview);
+                            if !replace_preview && r == self.route && self.pages.contains_key(&r) && matches!(r, Route::Home(_)) {
                                 self.v.loading_since = None;
                                 continue;
                             }
@@ -1701,15 +1745,44 @@ impl Desk {
                                 }
                             }
                             if let Page::Profile(user) = p.as_ref() {
+                                self.avatar_preview = ImageSet::default();
                                 self.art.preload_avatar(ctx, &self.jobs, &user.avatar, self.extra.artwork);
                                 if self.jobs.user != user.username && !user.username.is_empty() {
                                     self.jobs.user = user.username.clone();
                                     self.reload(Route::library())
                                 }
                             }
+                            if !cfg!(test) && !self.jobs.user.is_empty()
+                                && (r == Route::home() || r == Route::library() || r == Route::Profile)
+                            {
+                                let user = self.jobs.user.clone();
+                                let language = i18n::current().index();
+                                let page = p.clone();
+                                let generation = startup_cache::generation();
+                                tokio::task::spawn_blocking(move || startup_cache::store(&user, language, &page, generation));
+                            }
                             if r.uri() == LIKED {
                                 if let Page::List(l) = p.as_ref() {
                                     self.likes = l.tracks.iter().map(|t| t.uri.clone()).collect()
+                                }
+                            }
+                            // Count tracks, not just routes. A handful of large playlists can
+                            // outweigh dozens of ordinary pages. Preserve nearby navigation.
+                            if matches!(p.as_ref(), Page::List(_)) {
+                                let cached_tracks: usize = self.pages.values().map(|page| match page.as_ref() {
+                                    Page::List(list) => list.tracks.len(),
+                                    _ => 0,
+                                }).sum();
+                                if cached_tracks > 6_000 {
+                                    self.pages.retain(|k, page| {
+                                        !matches!(page.as_ref(), Page::List(_))
+                                            || *k == self.route || k.uri() == LIKED
+                                            || self.audio.is_context_active(k.uri())
+                                            || self.v.past.last() == Some(k)
+                                            || self.v.forward.last() == Some(k)
+                                            || self.v.pending_play.as_ref() == Some(k)
+                                            || self.v.restore.as_ref() == Some(k)
+                                    });
                                 }
                             }
                             if self.pages.len() > 48 {
@@ -1991,7 +2064,8 @@ impl Desk {
         } else if self.audio.is_playing() {
             125
         } else {
-            420
+            // Input still wakes the window immediately. Keep remote sessions responsive.
+            if self.v.connect_remote.is_empty() { 800 } else { 400 }
         };
         ctx.request_repaint_after(Duration::from_millis(delay))
     }

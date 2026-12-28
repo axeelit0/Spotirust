@@ -15,6 +15,7 @@ struct Texture {
 }
 #[derive(Default)]
 pub(crate) struct Raster {
+    atlas_rows: [u32; 2],
     glyph: Texture,
     sprite: Texture,
     images: HashMap<u32, Texture>,
@@ -31,10 +32,13 @@ impl Raster {
                 rgba: t.data, nv12: None,
             });
         }
-        for (color, t) in [(false, self.glyph), (true, self.sprite)] {
-            if t.w > 0 {
+        for (color, mut t) in [(false, self.glyph), (true, self.sprite)] {
+            // Only transfer populated rows. UVs still address the full atlas.
+            let rows = self.atlas_rows[color as usize];
+            if rows > 0 {
+                t.data.truncate(t.w * rows as usize * if color { 4 } else { 1 });
                 ctx.text.uploads.push(crate::text::AtlasUpload {
-                    color, x: 0, y: 0, w: t.w as u32, h: t.h as u32, data: t.data,
+                    color, x: 0, y: 0, w: t.w as u32, h: rows, data: t.data,
                 });
             }
         }
@@ -60,6 +64,8 @@ impl Raster {
         let text = &mut ctx.text;
         text.atlas_reset = false;
         for u in text.uploads.drain(..) {
+            let rows = &mut self.atlas_rows[u.color as usize];
+            *rows = (*rows).max(u.y + u.h);
             let (t, n, b) = if u.color {
                 (&mut self.sprite, SPRITE_ATLAS_SIZE as usize, 4)
             } else {

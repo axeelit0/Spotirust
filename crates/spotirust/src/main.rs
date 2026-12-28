@@ -9,6 +9,7 @@ mod autostart;
 mod chrome;
 mod connect;
 mod cover_cache;
+mod startup_cache;
 mod credits;
 mod css;
 mod debug_info;
@@ -139,13 +140,12 @@ impl Spotirust {
         }));
     }
     fn pump_tray(&mut self, ctx: &mut Context) {
-        let mut show = false;
-        let mut hide = false;
+        let mut visibility = None;
         let mut quit = false;
         while let Some(command) = tray::next() {
             match command {
-                tray::Command::Show => show = true,
-                tray::Command::Hide => hide = true,
+                tray::Command::Show => visibility = Some(true),
+                tray::Command::Hide => visibility = Some(false),
                 tray::Command::Quit => quit = true,
                 tray::Command::Toggle => {
                     if let Some(d) = self.desk.as_mut() {
@@ -166,7 +166,7 @@ impl Spotirust {
         }
         if quit {
             ctx.host_commands.push(HostCommand::Close);
-        } else if show {
+        } else if visibility == Some(true) {
             ctx.show_window();
             tray::set_visible(true);
             if let Some(d) = self.desk.as_mut() {
@@ -175,15 +175,26 @@ impl Spotirust {
                 d.v.entered = -1.;
                 d.v.prev_route = None;
                 d.v.prev_page = None;
+                d.v.prev_order = Default::default();
+                d.v.playlist_order = Default::default();
                 d.v.loading_done = None;
                 d.v.loading_since = None;
             } else {
                 self.login_since = None;
             }
-        } else if hide {
-            ctx.hide_window();
-            tray::set_visible(false);
+        } else if visibility == Some(false) {
+            self.hide_to_tray(ctx);
         }
+    }
+    fn hide_to_tray(&self, ctx: &mut Context) {
+        #[cfg(windows)]
+        if let Some(window) = self.window.as_deref() {
+            chrome::hide_to_tray(window);
+            tray::set_visible(false);
+            return;
+        }
+        ctx.hide_window();
+        tray::set_visible(false);
     }
     /// Everything that is quick. The slow rest is in `closed`, once the window is gone.
     fn shutdown(&mut self) {
@@ -529,6 +540,8 @@ impl App for Spotirust {
 
     fn setup(&mut self, ctx: &mut Context) {
         tray::set_waker(ctx.waker());
+        // Keep recently visible text for reverse scrolling, then reclaim old rows.
+        ctx.text.set_retention(Duration::from_secs(8));
         interface_font(ctx);
         ctx.theme.dark = true;
         ctx.theme.accent = ACCENT;
@@ -542,7 +555,9 @@ impl App for Spotirust {
         self.glow = Some(glow(ctx));
     }
     fn update(&mut self, ctx: &mut Context, info: &FrameInfo) {
-        ctx.request_repaint_after(Duration::from_millis(400));
+        if self.desk.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(if self.task.is_some() { 400 } else { 1000 }));
+        }
         if self.measure_display() {
             ctx.request_repaint()
         }
@@ -620,6 +635,7 @@ impl App for Spotirust {
             d.copy_debug_info(ctx, self.window.as_deref(), info);
             if d.v.logout {
                 if std::fs::write(signed_out(), b"").is_ok() && login::logout().is_ok() {
+                    startup_cache::clear();
                     if let Some(w) = self.window.as_deref() { self.mini.exit(w); }
                     d.v.mini_artwork.clear(ctx);
                     d.v.mini_lyrics.clear();
@@ -688,8 +704,7 @@ impl App for Spotirust {
                 && !d.updater.restarting()
         });
         if tray::enabled() && !tray::exiting() && minimize {
-            ctx.hide_window();
-            tray::set_visible(false);
+            self.hide_to_tray(ctx);
             return false;
         }
         self.shutdown();
@@ -847,6 +862,8 @@ struct Desk {
     route: Route,
     pages: Pages,
     loading: HashMap<Route, u64>,
+    home_preview: bool,
+    avatar_preview: ImageSet,
     errors: HashMap<Route, &'static str>,
     serial: u64,
     likes: HashSet<String>,

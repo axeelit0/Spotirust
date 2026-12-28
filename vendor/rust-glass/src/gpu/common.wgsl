@@ -32,6 +32,11 @@ fn sd_squircle(p: vec2f, half: vec2f, r_in: vec2f, n: f32) -> vec3f {
     let s = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
     let q = abs(p) - (half - r);
     if (q.x > 0.0 && q.y > 0.0) {
+        // Circular corners have an exact distance and normal without powers.
+        if (n == 2.0 && r.x == r.y) {
+            let len = length(q);
+            return vec3f(len - r.x, s * q / max(len, 1e-12));
+        }
         let u = q / r;
         let l = pow(pow(u.x, n) + pow(u.y, n), 1.0 / n);
         let k = pow(l, 1.0 - n);

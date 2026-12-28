@@ -963,9 +963,11 @@ impl Desk {
                 mixer::key_chip(ui, mid(tempo_x + 76., 60.), &tempo)
             }
             // The player passes over what it cannot play.
-            let later = (i + 1..n).filter(|_| mix && t.is_playable()).filter_map(|n| ts.get(list.order.map_or(n, |o| o[n])));
-            if let Some(next) = later.into_iter().find(|t| t.is_playable() && !self.track_blocked(t)) {
-                self.transition_chip(ui, id.with("transition"), sub(area, if flat { 46. } else { 42. }, step * i as f32 + h, w - 46., mixer::GAP), list.uri, [t, next])
+            if mix && t.is_playable() {
+                let mut later = (i + 1..n).filter_map(|n| ts.get(list.order.map_or(n, |o| o[n])));
+                if let Some(next) = later.find(|t| t.is_playable() && !self.track_blocked(t)) {
+                    self.transition_chip(ui, id.with("transition"), sub(area, if flat { 46. } else { 42. }, step * i as f32 + h, w - 46., mixer::GAP), list.uri, [t, next])
+                }
             }
             if let Some(al) = t.album.as_ref().filter(|_| album) {
                 let a = mid(album_x, date_x - album_x - 14.);
@@ -1114,7 +1116,7 @@ impl Desk {
             let sections = [
                 (Lyrics, tr("Lyrics")),
                 (Equalizer, tr("Equalizer")),
-                (AutoMix, tr("AutoMix · Beta")),
+                (AutoMix, tr("AutoMix")),
                 (Playback, tr("Audio")),
             ];
             let icons = [Icon::Mic, Icon::Sliders, Icon::Shuffle, Icon::Volume];
@@ -1315,9 +1317,7 @@ impl Desk {
             let b = self.setting_with(ui, tr("Mix length"), size);
             let labels = [tr("Short"), tr("Balanced"), tr("Long")];
             let mut index = MixLength::ALL.iter().position(|&x| x == self.extra.automix_length).unwrap_or(1);
-            let picked = ui.in_rect("automix-length", b, |ui| {
-                ui.add(Segmented::new(&mut index, &labels).width(b.width()))
-            });
+            let picked = choice_bar(ui, "automix-length", b, &mut index, &labels);
             if picked.changed() {
                 if self.local.mix_preview.is_some() {
                     self.player.send(PlayerCommand::StopMixPreview);
@@ -1367,22 +1367,16 @@ impl Desk {
         let audio = self.local.clone();
         let Some(a) = audio.now_playing.as_ref().filter(|a| a.uri == songs[0]) else { return };
         let Some(b) = audio.upcoming.iter().find(|i| i.track.uri == songs[1]) else { return };
-        #[cfg(windows)]
-        let prepared = self.mixer.ai.status() == ai_mix::Status::Ready;
-        #[cfg(not(windows))]
-        let prepared = false;
-        let mode = if prepared && blend.bars > 0 {
+        let mode = if blend.bars > 0 && blend.echo_handoff_ms == 0 {
             tr("Beat sync")
         } else if blend.loop_ms > 0 && blend.echo_handoff_ms > 0 {
             tr("Loop and echo")
+        } else if blend.echo_handoff_ms > 0 {
+            tr("Echo transition")
         } else if blend.glide_ms > 0 && (blend.speed - 1.).abs() > 0.001 {
             tr("Loop and tempo change")
         } else if blend.glide_ms > 0 {
             tr("Beat loop")
-        } else if blend.echo_handoff_ms > 0 {
-            tr("Echo transition")
-        } else if blend.bars > 0 {
-            tr("Beat sync")
         } else {
             tr("Smooth fade")
         };
@@ -1540,12 +1534,7 @@ impl Desk {
         };
         let b = self.setting(ui, tr("Repeat"));
         let repeat_labels = [tr("Off"), tr("All"), tr("One")];
-        if ui
-            .in_rect("rep", b, |ui| {
-                ui.add(Segmented::new(&mut mode, &repeat_labels).width(b.width()))
-            })
-            .changed()
-        {
+        if choice_bar(ui, "rep", b, &mut mode, &repeat_labels).changed() {
             self.set_repeat_active(
                 [RepeatMode::Off, RepeatMode::Context, RepeatMode::Track][mode],
             )
@@ -1633,7 +1622,7 @@ impl Desk {
         let b = self.setting(ui, tr("Artwork quality"));
         let mut quality = self.extra.artwork as usize;
         let labels = ArtworkQuality::ALL.map(|q| tr(q.label()));
-        if ui.in_rect("artwork-quality", b, |ui| ui.add(Segmented::new(&mut quality, &labels).width(b.width()))).changed() {
+        if choice_bar(ui, "artwork-quality", b, &mut quality, &labels).changed() {
             self.set_artwork(ui.ctx, ArtworkQuality::ALL[quality])
         }
         para(
@@ -1651,12 +1640,7 @@ impl Desk {
             FpsLimit::Adaptive => 2,
         };
         let fps_labels = [tr("60 fps"), tr("90 fps"), tr("Adaptive")];
-        if ui
-            .in_rect("fps-limit", b, |ui| {
-                ui.add(Segmented::new(&mut limit, &fps_labels).width(b.width()))
-            })
-            .changed()
-        {
+        if choice_bar(ui, "fps-limit", b, &mut limit, &fps_labels).changed() {
             self.extra.fps_limit = match limit {
                 0 => FpsLimit::Fps60,
                 1 => FpsLimit::Fps90,
@@ -1727,21 +1711,13 @@ impl Desk {
     fn lyrics_settings(&mut self, ui: &mut Ui) {
         let b = self.setting(ui, tr("Text size"));
         let lyric_sizes = [tr("Small"), tr("Normal"), tr("Large")];
-        if ui
-            .in_rect("text-size", b, |ui| {
-                ui.add(
-                    Segmented::new(&mut self.extra.lyric_size, &lyric_sizes)
-                        .width(b.width()),
-                )
-            })
-            .changed()
-        {
+        if choice_bar(ui, "text-size", b, &mut self.extra.lyric_size, &lyric_sizes).changed() {
             self.save()
         }
         let b = self.setting(ui, tr("Highlight"));
         let mut mode = self.extra.lyric_mode as usize;
         let modes = LyricMode::ALL.map(|(_, label)| tr(label));
-        if ui.in_rect("lyric-mode", b, |ui| ui.add(Segmented::new(&mut mode, &modes).width(b.width()))).changed() {
+        if choice_bar(ui, "lyric-mode", b, &mut mode, &modes).changed() {
             self.extra.lyric_mode = LyricMode::ALL[mode].0;
             self.save()
         }
@@ -1916,12 +1892,7 @@ impl Desk {
             .iter()
             .position(|v| *v == self.prefs.audio_cache_limit_mb)
             .unwrap_or(2);
-        if ui
-            .in_rect("limit", a, |ui| {
-                ui.add(Segmented::new(&mut i, &["128", "256", "512", "1G", "2G"]).width(a.width()))
-            })
-            .changed()
-        {
+        if choice_bar(ui, "limit", a, &mut i, &["128", "256", "512", "1G", "2G"]).changed() {
             self.prefs.audio_cache_limit_mb = limits[i];
             self.save()
         }

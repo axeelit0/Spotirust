@@ -26,6 +26,17 @@ pub struct Headless {
 }
 
 impl Headless {
+    #[cfg(test)]
+    pub(crate) fn check_surface_reuse(&mut self) {
+        let (w, h) = self.size;
+        let data = &self.ctx.paint.data;
+        self.renderer.set_full_redraw(false);
+        assert!(self.renderer.render_to(data, w, h, true, || panic!("duplicate acquired a surface")));
+        assert!(!self.renderer.render_to(data, w, h, false, || None));
+        // Surface loss must force a complete redraw even for identical input.
+        assert!(self.renderer.render_to(data, w, h, true, || Some(self.view.clone())));
+        assert!(self.renderer.frame_stats.redrawn_px >= u64::from(w) * u64::from(h));
+    }
     /// Creates a host that renders `width` by `height` pixels at
     /// `pixels_per_point`.
     ///

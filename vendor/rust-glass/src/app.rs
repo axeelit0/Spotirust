@@ -251,14 +251,20 @@ pub(crate) fn run_ui(
     }
 }
 
-struct Live {
-    window: Arc<Window>,
+struct DisplayOutput {
     gpu: Gpu,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+}
+
+type Prepared = Result<(DisplayOutput, Option<Renderer>, String), String>;
+
+struct Live {
+    window: Arc<Window>,
+    output: Option<DisplayOutput>,
     renderer: Option<Renderer>,
     raster: Option<crate::raster::Raster>,
-    preparing: Option<std::sync::mpsc::Receiver<Renderer>>,
+    preparing: Option<std::sync::mpsc::Receiver<Prepared>>,
     /// Radius of the window corners in points, 0 for a surface without alpha.
     corner: f32,
     cursor: Cursor,
@@ -365,6 +371,7 @@ struct Host<A: App> {
     info: FrameInfo,
     clipboard: Option<Clipboard>,
     redraw: bool,
+    force_present: bool,
     was_animating: bool,
     /// The last frame reached the GPU surface, whose present mode paces the next.
     paced: bool,
@@ -397,6 +404,7 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         info: FrameInfo::default(),
         clipboard: None,
         redraw: true,
+        force_present: true,
         was_animating: false,
         paced: false,
         error: None,
@@ -464,12 +472,51 @@ impl<A: App> Host<A> {
         self.ctx.set_waker(Waker(Arc::new(move || {
             let _ = proxy.send_event(HostEvent::Wake);
         })));
+        let size = window.inner_size();
+        let (low_power, vsync) = (o.low_power, o.vsync);
+        let radius = self.app.corner_radius();
+        // DWM handles Windows corners. Device discovery, driver startup and
+        // shader compilation can all run while the software UI handles input.
+        #[cfg(windows)]
+        if radius == 0. && std::env::var_os("WGPU_BACKEND").is_none()
+            && let instance = Gpu::instance_for(wgpu::Backends::DX12)
+            && let Ok(surface) = instance.create_surface(window.clone())
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = self.ctx.waker();
+            std::thread::spawn(move || {
+                let ready = Gpu::new(instance, Some(&surface), low_power).and_then(|gpu| {
+                    if gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+                        return Err("DX12 software adapter".into());
+                    }
+                    Self::prepare_output(gpu, surface, size, vsync)
+                });
+                if tx.send(ready).is_ok() {
+                    if let Some(w) = wake { w.wake(); }
+                }
+            });
+            self.ctx.paint.software = true;
+            return Ok(Live { window, access, output: None, renderer: None,
+                raster: Some(Default::default()), preparing: Some(rx), corner: 0.,
+                cursor: Cursor::Default, ime: None });
+        }
+        let (mut output, renderer, description) = Self::prepare(window.clone(), size, low_power, vsync)?;
+        let caps = output.surface.get_capabilities(&output.gpu.adapter);
+        let corner = round_corners(&window, &caps, &mut output.config, radius);
+        self.ctx.graphics = description;
+        self.ctx.paint.software = renderer.is_none();
+        let raster = renderer.is_none().then(crate::raster::Raster::default);
+        output.config.width = 0;
+        Ok(Live { window, output: Some(output), renderer, raster, preparing: None, corner, cursor: Cursor::Default, access, ime: None })
+    }
+
+    fn prepare(window: Arc<Window>, size: PhysicalSize<u32>, low_power: bool, vsync: bool) -> Prepared {
         let open = |instance: wgpu::Instance, software: bool| {
             let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
             let gpu = if software {
-                Gpu::new_software(instance, Some(&surface), o.low_power)?
+                Gpu::new_software(instance, Some(&surface), low_power)?
             } else {
-                Gpu::new(instance, Some(&surface), o.low_power)?
+                Gpu::new(instance, Some(&surface), low_power)?
             };
             Ok::<_, String>((gpu, surface))
         };
@@ -508,8 +555,12 @@ impl<A: App> Host<A> {
                 Err(_) => open(Gpu::instance(), true)?,
             }
         };
+        Self::prepare_output(gpu, surface, size, vsync)
+    }
+
+    fn prepare_output(gpu: Gpu, surface: wgpu::Surface<'static>, size: PhysicalSize<u32>, vsync: bool) -> Prepared {
         let info = gpu.adapter.get_info();
-        self.ctx.paint.software = info.device_type == wgpu::DeviceType::Cpu
+        let software = info.device_type == wgpu::DeviceType::Cpu
             || info.name.contains("Microsoft Basic Render");
         let caps = surface.get_capabilities(&gpu.adapter);
         let format = caps
@@ -517,41 +568,19 @@ impl<A: App> Host<A> {
             .iter()
             .copied()
             .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-            .unwrap_or(caps.formats[0]);
-        let size = window.inner_size();
+            .or_else(|| caps.formats.first().copied()).ok_or("no surface formats")?;
         let mut config = surface
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .ok_or("the surface is not supported by the adapter")?;
         config.format = format;
-        let cpu = cfg!(windows) && self.ctx.paint.software;
+        let cpu = cfg!(windows) && software;
         config.present_mode =
-            if o.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+            if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
         config.desired_maximum_frame_latency = 1;
-        let corner = round_corners(&window, &caps, &mut config, self.app.corner_radius());
-        // On Windows, show the interactive software UI while DX12 compiles
-        // its pipelines. Only the UI thread touches the window and surface.
-        #[cfg(windows)]
-        let preparing = (!cpu).then(|| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let gpu = gpu.clone();
-            let wake = self.ctx.waker();
-            std::thread::spawn(move || {
-                if tx.send(Renderer::new(&gpu, format)).is_ok() {
-                    if let Some(w) = wake { w.wake(); }
-                }
-            });
-            rx
-        });
-        #[cfg(not(windows))]
-        let preparing = None;
-        let software = cpu || preparing.is_some();
-        self.ctx.paint.software = software;
-        if !software { surface.configure(&gpu.device, &config); }
-        let renderer = (!software).then(|| Renderer::new(&gpu, format));
-        let raster = software.then(crate::raster::Raster::default);
+        let renderer = (!cpu).then(|| Renderer::new(&gpu, format));
         log::info!("rendering on {}", gpu.describe());
-        self.ctx.graphics = format!("{}, {:?}, {:?}, driver {} {}", info.name, info.device_type, info.backend, info.driver, info.driver_info).trim_end().trim_end_matches(", driver").into();
-        Ok(Live { window, gpu, surface, config, renderer, raster, preparing, corner, cursor: Cursor::Default, access, ime: None })
+        let description = format!("{}, {:?}, {:?}, driver {} {}", info.name, info.device_type, info.backend, info.driver, info.driver_info).trim_end().trim_end_matches(", driver").into();
+        Ok((DisplayOutput { gpu, surface, config }, renderer, description))
     }
 
     fn hide(&mut self, el: &ActiveEventLoop) {
@@ -561,7 +590,7 @@ impl<A: App> Host<A> {
             }
             return;
         }
-        let Some(Live { window, gpu, config, renderer, .. }) = self.live.take() else { return };
+        let Some(Live { window, output: Some(DisplayOutput { gpu, config, .. }), renderer, .. }) = self.live.take() else { return };
         if window.fullscreen().is_none() {
             let size = window.inner_size().to_logical(window.scale_factor());
             self.options.size = (size.width, size.height);
@@ -592,7 +621,7 @@ impl<A: App> Host<A> {
                 p.config.width = 0;
                 self.app.host_window(window.clone());
                 let Parked { gpu, config, renderer } = p;
-                self.live = Some(Live { window, gpu, surface, config, renderer, raster: None, preparing: None, corner, cursor: Cursor::Default, access, ime: None });
+                self.live = Some(Live { window, output: Some(DisplayOutput { gpu, surface, config }), renderer, raster: None, preparing: None, corner, cursor: Cursor::Default, access, ime: None });
             }
             Err(e) => {
                 log::error!("the window stays hidden: {e}");
@@ -601,28 +630,47 @@ impl<A: App> Host<A> {
         }
     }
 
-    fn frame(&mut self) {
+    fn frame(&mut self, mut allow_skip: bool) {
         let Some(live) = &mut self.live else { return };
         let PhysicalSize { width, height } = live.window.inner_size();
         if width == 0 || height == 0 {
             return;
         }
-        if (width, height) != (live.config.width, live.config.height) {
-            live.config.width = width;
-            live.config.height = height;
-            if live.raster.is_none() { live.surface.configure(&live.gpu.device, &live.config); }
-        }
         if let Some(rx) = &live.preparing {
-            match rx.try_recv() {
-                Ok(renderer) => {
-                    live.surface.configure(&live.gpu.device, &live.config);
-                    if let Some(raster) = live.raster.take() { raster.handoff(&mut self.ctx); }
-                    live.renderer = Some(renderer);
+            let result = match rx.try_recv() {
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Platform fallback must acquire window handles on the UI thread.
+                    Ok(Self::prepare(live.window.clone(), PhysicalSize::new(width, height),
+                        self.options.low_power, self.options.vsync))
+                }
+                result => result,
+            };
+            match result {
+                Ok(Ok((mut output, renderer, description))) => {
+                    self.ctx.graphics = description;
+                    if let Some(renderer) = renderer {
+                        output.config.width = 0;
+                        if let Some(raster) = live.raster.take() { raster.handoff(&mut self.ctx); }
+                        live.renderer = Some(renderer);
+                        live.output = Some(output);
+                        self.ctx.paint.software = false;
+                    }
                     live.preparing = None;
-                    self.ctx.paint.software = false;
+                }
+                Ok(Err(e)) => {
+                    log::warn!("Using software graphics: {e}");
+                    live.preparing = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => live.preparing = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => (),
+            }
+        }
+        if let Some(out) = &mut live.output {
+            if (width, height) != (out.config.width, out.config.height) {
+                allow_skip = false;
+                out.config.width = width;
+                out.config.height = height;
+                if live.renderer.is_some() { out.surface.configure(&out.gpu.device, &out.config); }
             }
         }
         let now = Instant::now();
@@ -688,36 +736,45 @@ impl<A: App> Host<A> {
         } else if let Some(raster)=&mut live.raster {raster.upload(&mut self.ctx); }
 
         let enc;
-        if let Some(renderer) = &mut live.renderer {
+        if let (Some(renderer), Some(out)) = (&mut live.renderer, &mut live.output) {
             use wgpu::CurrentSurfaceTexture as C;
-            let frame = match live.surface.get_current_texture() {
-                C::Success(t) => t,
-                C::Suboptimal(t) => {
-                    // Use it now, reconfigure on the next frame.
-                    live.config.width = 0;
-                    t
-                }
-                C::Outdated | C::Lost => {
-                    live.surface.configure(&live.gpu.device, &live.config);
-                    self.redraw = true;
-                    return;
-                }
-                _ => {
-                    self.redraw = !live.window.is_minimized().unwrap_or(false);
-                    return;
-                }
-            };
             enc = Instant::now();
-            let view = frame.texture.create_view(&Default::default());
             let square = live.corner <= 0.0
                 || live.window.is_maximized()
                 || live.window.fullscreen().is_some();
-            renderer.corner = if square { 0.0 } else { live.corner * ppp };
-            renderer.render(&self.ctx.paint.data, &view, width, height);
+            let corner = if square { 0.0 } else { live.corner * ppp };
+            allow_skip &= renderer.corner == corner;
+            renderer.corner = corner;
+            let mut pending = None;
+            let ok = renderer.render_to(&self.ctx.paint.data, width, height, allow_skip, || {
+                let frame = match out.surface.get_current_texture() {
+                    C::Success(t) => t,
+                    C::Suboptimal(t) => {
+                        // Use it now, reconfigure on the next frame.
+                        out.config.width = 0;
+                        t
+                    }
+                    C::Outdated | C::Lost => {
+                        out.surface.configure(&out.gpu.device, &out.config);
+                        self.redraw = true;
+                        return None;
+                    }
+                    _ => {
+                        self.redraw = !live.window.is_minimized().unwrap_or(false);
+                        return None;
+                    }
+                };
+                let view = frame.texture.create_view(&Default::default());
+                pending = Some(frame);
+                Some(view)
+            });
+            if !ok { return; }
             self.info.gpu = renderer.frame_stats;
-            live.window.pre_present_notify();
-            live.gpu.queue.present(frame);
-            self.paced = true;
+            if let Some(frame) = pending {
+                live.window.pre_present_notify();
+                out.gpu.queue.present(frame);
+                self.paced = true;
+            }
         } else {
             enc = Instant::now();
             #[cfg(windows)]
@@ -817,6 +874,7 @@ impl<A: App> Host<A> {
                         l.window.set_visible(true);
                         l.window.set_minimized(false);
                         l.window.focus_window();
+                        self.force_present = true;
                         self.redraw = true;
                     }
                 }
@@ -937,7 +995,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 self.app.host_window(l.window.clone());
                 self.live = Some(l);
                 self.app.setup(&mut self.ctx);
-                self.frame();
+                self.frame(false);
                 if let Some(l) = &self.live
                     && self.options.visible
                 {
@@ -983,8 +1041,9 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.redraw = false;
-                self.frame();
+                let requested = std::mem::take(&mut self.redraw);
+                let force = std::mem::take(&mut self.force_present);
+                self.frame(requested && !force);
                 dirty = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1063,10 +1122,13 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::Ime(Ime::Preedit(t, c)) => self.events.push(Event::Preedit(t, c)),
             WindowEvent::Ime(Ime::Disabled) => self.events.push(Event::Preedit(String::new(), None)),
-            WindowEvent::Focused(f) => self.events.push(Event::Focus(f)),
+            WindowEvent::Focused(f) => {
+                self.force_present |= f;
+                self.events.push(Event::Focus(f));
+            }
             WindowEvent::DroppedFile(p) => self.app.file_dropped(&mut self.ctx, &p),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {}
-            WindowEvent::Occluded(false) | WindowEvent::ThemeChanged(_) => {}
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Occluded(false) | WindowEvent::ThemeChanged(_) => self.force_present = true,
             _ => dirty = false,
         }
         self.redraw |= dirty;

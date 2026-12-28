@@ -342,7 +342,7 @@ impl Desk {
         let page = area.shrink2(vec2(GUTTER, 0.));
 
         if away < 0.999 {
-            Panel::new("library", shelf).padding(0.).corner(t.radius).show(ctx, |ui| {
+            Panel::new("library", shelf).adjustable(false).padding(0.).corner(t.radius).show(ctx, |ui| {
                 ui.clip = ui.clip.intersect(shelf);
                 let opacity = ui.opacity;
                 ui.opacity = opacity * lang_alpha;
@@ -375,7 +375,7 @@ impl Desk {
             // Denser than other glass: bright covers scroll right below the times.
             let dense = Material { dark_range: (0.06, 0.39), ..ctx.theme.thick };
             let corner = if small { 22. } else { 19. };
-            Panel::new("player", bar).padding(0.).corner(corner).material(dense).presence(1. - expand).show(ctx, |ui| {
+            Panel::new("player", bar).adjustable(true).padding(0.).corner(corner).material(dense).presence(1. - expand).show(ctx, |ui| {
                 let opacity = ui.opacity;
                 ui.opacity = opacity * lang_alpha;
                 self.player_bar(ui, bar, small);
@@ -642,7 +642,7 @@ impl Desk {
                                 self.page_view(
                                     ui,
                                     &old_route,
-                                    old_page.as_deref(),
+                                    old_page.as_ref(),
                                     body.translate(vec2(old_dx, old_dy)),
                                     insets,
                                     fade,
@@ -654,6 +654,7 @@ impl Desk {
                 }
                 if inn >= 1. {
                     self.v.prev_page = None;
+                    self.v.prev_order = Default::default();
                     self.v.prev_route = None;
                 }
             }
@@ -662,7 +663,7 @@ impl Desk {
             page_scroll = self.page_view(
                 ui,
                 &route,
-                p.as_deref(),
+                p.as_ref(),
                 body.translate(vec2(new_dx, new_dy + lang_slide)),
                 insets,
                 fade,
@@ -729,7 +730,7 @@ impl Desk {
 
     pub fn search_box(&mut self, ui: &mut Ui, w: f32, hint: &str) {
         let submit = ui.ctx.input.key(Key::Enter) && !self.dj.editing && self.v.menu.is_none();
-        let r = ui.add(TextEdit::new(&mut self.v.query).search().hint(hint).width(w));
+        let r = ui.add(TextEdit::new(&mut self.v.query).search().adjustable().hint(hint).width(w));
         ui.ctx.access_label(r.id, tr("Search"));
         self.v.search_rect = r.rect;
         if std::mem::take(&mut self.v.focus_search) {
@@ -799,7 +800,7 @@ impl Desk {
         let (mut gone, mut clear, mut browse) = (None, false, false);
         let mut play_recent = None;
         let mut opened: Option<(RecentItem, Rect)> = None;
-        Panel::new("recent-searches", panel).presence(t).order(Order::Window).padding(12.).corner(self.look.radius).show(ctx, |ui| {
+        Panel::new("recent-searches", panel).reveal_from(field).presence(t).order(Order::Window).padding(12.).corner(self.look.radius).show(ctx, |ui| {
             ui.opacity *= t;
             ui.enabled = open;
             ui.spacing = 0.;
@@ -892,7 +893,7 @@ impl Desk {
         let (r, h) = hit(ui, "me", a, tr("Profile and settings"));
         let art = match self.pages.get(&Route::Profile).map(AsRef::as_ref) {
             Some(Page::Profile(p)) => p.avatar.clone(),
-            _ => ImageSet::default(),
+            _ => self.avatar_preview.clone(),
         };
         self.cover(ui, a, &art, true, Icon::User);
         let on = self.route == Route::Settings;

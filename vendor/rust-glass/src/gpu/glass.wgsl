@@ -66,13 +66,15 @@ struct GShape {
     half: vec2f,
     radius: vec2f,
     power: f32,
-    tint_a: f32,
+    transparency: f32,
     tint: vec4f,
 };
 
 @group(0) @binding(3) var<storage, read> glasses: array<Glass>;
 @group(0) @binding(4) var<storage, read> gshapes: array<GShape>;
 @group(1) @binding(0) var backdrop: texture_2d<f32>;
+override frosted: bool = false;
+override fine: bool = false;
 
 struct VOut {
     @builtin(position) pos: vec4f,
@@ -124,6 +126,7 @@ fn field(start: u32, count: u32, k: f32, p: vec2f) -> Field {
     f.tint = s0.tint;
     f.half = min(s0.half.x, s0.half.y);
     for (var i = 1u; i < count; i++) {
+        if (frosted) { break; }
         let s = gshapes[start + i];
         let b = sd_squircle(p - s.center, s.half, s.radius, s.power);
         let kk = max(k, 0.001);
@@ -174,8 +177,22 @@ fn gauss(x: f32) -> f32 {
     return exp(-x * x);
 }
 
-fn bicubic(uv: vec2f, lod: f32) -> vec3f {
-    let dim = vec2f(textureDimensions(backdrop, i32(lod)));
+// A pass with exclusively blurred reads omits logical level zero.
+fn physical_lod(level: f32) -> f32 {
+    return max(0.0, level - f32(6u - textureNumLevels(backdrop)));
+}
+
+fn bicubic(uv: vec2f, level: f32) -> vec3f {
+    let lod = physical_lod(level);
+    // Targets are padded to 32 texels for the six mip levels. The
+    // physical chain can start at level one when no sharp reads exist.
+    var dim: vec2f;
+    if (fine) {
+        let logical = u32(lod) + (6u - textureNumLevels(backdrop));
+        dim = G.tex_size / f32(1u << logical);
+    } else {
+        dim = vec2f(textureDimensions(backdrop, i32(lod)));
+    }
     let x = uv * dim - 0.5;
     let f = fract(x);
     let i = floor(x);
@@ -202,8 +219,8 @@ fn sample_bg(p: vec2f, r: f32) -> vec3f {
         return textureSampleLevel(backdrop, samp, uv, 0.0).rgb;
     }
     let lod = clamp(log2(1.0 + r * 0.75), 0.0, 5.0);
-    if (G.quality > 1.5) {
-        return textureSampleLevel(backdrop, samp, uv, lod).rgb;
+    if (!fine && G.quality > 1.5) {
+        return textureSampleLevel(backdrop, samp, uv, physical_lod(lod)).rgb;
     }
     let l0 = floor(lod);
     let a = bicubic(uv, l0);
@@ -221,8 +238,8 @@ fn sample_bg(p: vec2f, r: f32) -> vec3f {
 fn sample_wide(p: vec2f, r: f32) -> vec3f {
     let q = clamp(p, vec2f(0.5), G.size - 0.5);
     let lod = clamp(round(log2(1.0 + r * 0.75)), 0.0, 5.0);
-    if (G.quality > 1.5) {
-        return textureSampleLevel(backdrop, samp, q / G.tex_size, lod).rgb;
+    if (!fine && G.quality > 1.5) {
+        return textureSampleLevel(backdrop, samp, q / G.tex_size, physical_lod(lod)).rgb;
     }
     return bicubic(q / G.tex_size, lod);
 }
@@ -267,7 +284,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
 
     // Shadow, under the glass and tinted by the light that passed through it.
     var under = vec4f(0.0);
-    if (cov < 1.0 && g.shadow > 0.001) {
+    if (!frosted && cov < 1.0 && g.shadow > 0.001) {
         let ds = field_d(g.shape_start, g.shape_count, g.fuse, p - vec2f(0.0, g.shadow_y));
         let soft = 1.0 / (1.0 + exp(ds / (g.shadow_radius * 0.38)));
         let contact = exp(-max(d, 0.0) / (1.2 * G.ppp)) * min(g.dark_edge, 0.3) * 0.30;
@@ -303,15 +320,18 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         let base = g.origin + (p - g.origin) / max(g.magnify, 0.05);
         let side = n.x * n.x * n.x * n.x;
         let shift = lens(g, depth, side, 0.0);
-        // How many backdrop pixels one screen pixel covers along the normal.
-        // Near the rim this grows quickly, so those pixels are supersampled.
-        let foot = abs(1.0 - lens(g, depth + 0.5, side, 0.0) + lens(g, max(depth - 0.5, 0.0), side, 0.0));
         // The rim of real glass stays clearer than its body.
         var blur = g.blur * mix(0.45, 1.0, smoothstep(0.0, max(g.inner_height, 1.0), depth));
+        // The footprint only triggers supersampling below 3 px and can
+        // widen the blur to at most 6 px. Larger radii need neither probe.
+        var foot = 1.0;
+        if (!frosted && blur < 6.0) {
+            foot = abs(1.0 - lens(g, depth + 0.5, side, 0.0) + lens(g, max(depth - 0.5, 0.0), side, 0.0));
+        }
 
         var c: vec3f;
         let spread = abs(shift * dispersion) + abs(corner) * 4.0 * step(depth, max(g.pinch_width, g.inner_height));
-        if (blur < 3.0 && (spread > 0.35 || foot > 1.3) && G.quality < 1.5) {
+        if (!frosted && blur < 3.0 && (spread > 0.35 || foot > 1.3) && G.quality < 1.5) {
             var sum = vec3f(0.0);
             var wsum = vec3f(0.0);
             let rr = max(select(blur, 0.0, blur < 1.2), min(foot * 0.09, 2.0));
@@ -330,7 +350,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
             c = sum / wsum;
         } else {
             blur = max(blur, min((foot - 1.0) * 0.4, 6.0));
-            if (spread > 0.35 && G.quality < 1.5) {
+            if (spread > 0.35 && (fine || G.quality < 1.5)) {
                 c.r = sample_bg(base + n * shift * (1.0 + dispersion), blur).r;
                 c.g = sample_bg(base + n * shift, blur).g;
                 c.b = sample_bg(base + n * shift * (1.0 - dispersion), blur).b;
@@ -340,7 +360,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         }
 
         // Light from the wider surroundings spills onto the edge.
-        if (g.light_spill > 0.0 && G.quality < 1.5) {
+        if (g.light_spill > 0.0 && (fine || G.quality < 1.5)) {
             let e = g.light_spill * (1.0 - 0.5 * g.tint.z) * exp(-depth / max(g.inner_height * 0.8, 1.0));
             if (e > 0.008) {
                 let q = p + n * (g.inner_height * 0.8 + 6.0 * G.ppp);
@@ -416,5 +436,6 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         out = vec4f(clamp(c, vec3f(0.0), vec3f(1.0)) * a, a) + under * (1.0 - a);
     }
 
-    return out;
+    // The glass is premultiplied. Its labels and icons are separate draws.
+    return out * (1.0 - gshapes[g.shape_start].transparency);
 }

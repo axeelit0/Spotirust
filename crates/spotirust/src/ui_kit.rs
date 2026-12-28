@@ -173,6 +173,16 @@ pub fn welcome_header(ui: &mut Ui, title: &str, subtitle: &str, t: f32, busy: bo
 pub fn row(ui: &mut Ui, h: f32) -> Rect {
     ui.allocate(vec2(ui.available_width(), h))
 }
+/// Compact, right-aligned choices. Reduce padding before shrinking text.
+pub fn choice_bar(ui: &mut Ui, id: &str, slot: Rect, selected: &mut usize, labels: &[&str]) -> Response {
+    let text: f32 = labels.iter().map(|s| ui.ctx.measure(s, 12.8, Weight::Semibold).x).sum();
+    let count = labels.len() as f32;
+    let width = (text + 26. * count).min(slot.width());
+    let scale = (width / (text + 16. * count).max(1.)).min(1.);
+    let area = sub(slot, slot.width() - width, (slot.height() - 34. * scale) * 0.5, width, 34. * scale);
+    ui.in_rect(id, area, |ui| ui.add(Segmented::new(selected, labels).fit().width(width).scale(scale)))
+}
+
 pub fn sub(a: Rect, x: f32, y: f32, w: f32, h: f32) -> Rect {
     rect(a.left() + x, a.top() + y, w, h)
 }
@@ -1214,8 +1224,38 @@ pub fn sized_spinner(ui: &mut Ui, mid: Vec2, alpha: f32, radius: f32) {
 /// Luma that all but the brightest twentieth of an RGBA picture stays below.
 fn brightest(rgba: &[u8]) -> f32 {
     let mut luma: Vec<f32> = rgba.chunks_exact(4).map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).collect();
-    luma.sort_by(f32::total_cmp);
-    luma.get(luma.len() * 19 / 20).copied().unwrap_or(0.)
+    if luma.is_empty() { return 0.; }
+    let rank = luma.len() * 19 / 20;
+    *luma.select_nth_unstable_by(rank, f32::total_cmp).1
+}
+
+// Keep the worker's small preview until this cover is actually used
+// as a wallpaper. Move its bytes into the upload queue exactly once.
+enum Backdrop {
+    Pending(Vec<u8>),
+    Ready(ImageId, f32),
+}
+
+impl Backdrop {
+    fn id(&self) -> Option<ImageId> {
+        match self {
+            Self::Pending(_) => None,
+            Self::Ready(id, _) => Some(*id),
+        }
+    }
+
+    fn resolve(&mut self, ctx: &mut Context) -> (ImageId, f32) {
+        match self {
+            Self::Ready(id, light) => (*id, *light),
+            Self::Pending(pixels) => {
+                let edge = (pixels.len() as f32 / 4.).sqrt() as u32;
+                let light = brightest(pixels);
+                let id = ctx.add_image(edge, edge, std::mem::take(pixels));
+                *self = Self::Ready(id, light);
+                (id, light)
+            }
+        }
+    }
 }
 struct ImageEntry {
     id: ImageId,
@@ -1224,19 +1264,23 @@ struct ImageEntry {
     born: f64,
     seen: u64,
     aspect: f32,
-    blur: ImageId,
-    light: f32,
+    backdrop: Backdrop,
     /// Loaded for another artwork quality, and not asked for since.
     old: bool,
 }
 // Base RGBA surfaces, before GPU mipmaps, which add a third. Keep the memory
 // cache small; older covers reload quickly from the on-disk cover cache.
-const ART_BUDGET: usize = 64 * 1024 * 1024;
+const ART_BUDGET: usize = 20 * 1024 * 1024;
 const MAX_ART_IMAGES: usize = 96;
-const MAX_PENDING_ART: usize = 16;
+const MAX_PENDING_ART: usize = 24;
 /// Covers are kept no larger than this until one is shown larger. A power of two, because older
 /// GPUs round textures with mipmaps up to one: 640 pixels take as much memory as 1024.
 pub const COVER_PX: u32 = 512;
+
+fn cover_limit(px: f32) -> u32 {
+    let needed = (px * 1.3).ceil() as u32;
+    [96, 160, 256, COVER_PX].into_iter().find(|&n| n >= needed).unwrap_or(1280)
+}
 
 #[derive(Default)]
 pub struct Art {
@@ -1246,8 +1290,8 @@ pub struct Art {
     /// URLs already shown (or loaded from disk) in this session: their
     /// re-insertion must not fade from a placeholder again.
     known: HashSet<u64>,
-    /// Pictures that were shown larger than [`COVER_PX`], and are loaded in full since.
-    full: HashSet<String>,
+    /// Largest requested decode per URL, even if the source itself was smaller.
+    requested: HashMap<String, u32>,
     /// When, and whether the server said that there is no such picture.
     failed: HashMap<String, (f64, bool)>,
     wall: Option<ImageId>,
@@ -1297,14 +1341,16 @@ impl Art {
         // 30 is how large `Desk::me` draws it.
         let url = self.source(art, 30., ctx.pixels_per_point, quality, ctx.time);
         if let Some(url) = url.filter(|url| self.reserve(url, ctx.time, true)) {
-            jobs.image(url, true, false);
+            let limit = cover_limit(30. * ctx.pixels_per_point);
+            self.requested.insert(url.clone(), limit);
+            jobs.image(url, true, limit, ctx.waker());
         }
     }
 
-    fn request(&mut self, ctx: &Context, jobs: &Jobs, url: String) {
+    fn request(&mut self, ctx: &Context, jobs: &Jobs, url: String, limit: u32) {
         if self.reserve(&url, ctx.time, false) {
-            let full = self.full.contains(&url);
-            jobs.image(url, false, full);
+            self.requested.insert(url.clone(), limit);
+            jobs.image(url, false, limit, ctx.waker());
         }
     }
 
@@ -1313,12 +1359,20 @@ impl Art {
     /// another size appeared at minus infinity, so it does not fade in again.
     fn picture(&mut self, ctx: &Context, jobs: &Jobs, art: &ImageSet, side: f32, quality: ArtworkQuality) -> Option<(ImageId, f64, f32)> {
         let url = self.source(art, side, ctx.pixels_per_point, quality, ctx.time)?;
-        // As in `source`, a picture has to be a bit larger than it is drawn.
-        let failed = self.failed.get(&url).is_some_and(|(t, _)| ctx.time - t <= 60.);
-        if side * ctx.pixels_per_point * 1.3 > COVER_PX as f32 && !failed && !self.full.contains(&url) && !self.pending.contains(&url) {
-            self.full.insert(url.clone());
-            if self.images.contains_key(&url) && self.pending.insert(url.clone()) {
-                jobs.image(url.clone(), false, true)
+        let limit = cover_limit(side * ctx.pixels_per_point);
+        if let Some(e) = self.images.get_mut(&url) {
+            if limit > self.requested.get(&url).copied().unwrap_or(COVER_PX)
+                && self.pending.len() < MAX_PENDING_ART
+                && self.failed.get(&url).is_none_or(|(t, _)| ctx.time - t > 60.)
+                && self.pending.insert(url.clone())
+            {
+                self.requested.insert(url.clone(), limit);
+                jobs.image(url.clone(), false, limit, ctx.waker());
+            }
+            if ctx.time - e.born > 0.5 {
+                e.old = false;
+                e.seen = ctx.frame;
+                return Some((e.id, e.born, e.aspect));
             }
         }
         let other = urls(art).filter(|u| *u != url).filter_map(|u| Some((self.images.get(&*u)?.bytes, u))).max_by_key(|x| x.0).map(|x| x.1);
@@ -1334,9 +1388,9 @@ impl Art {
         } else {
             // A file that is not listed is large and may be missing: the listed one covers the wait.
             if !shown && art.sources.iter().all(|s| s.url != url) {
-                self.request(ctx, jobs, art.pick(u32::MAX)?)
+                self.request(ctx, jobs, art.pick(u32::MAX)?, limit)
             }
-            self.request(ctx, jobs, url);
+            self.request(ctx, jobs, url, limit);
             let e = self.images.get_mut(&*other?)?;
             e.born = f64::NEG_INFINITY;
             e
@@ -1351,7 +1405,7 @@ impl Art {
     pub fn clear(&mut self, ctx: &mut Context) {
         for (_, e) in self.images.drain() {
             ctx.remove_image(e.id);
-            ctx.remove_image(e.blur)
+            if let Some(id) = e.backdrop.id() { ctx.remove_image(id); }
         }
         *self = Self::default();
     }
@@ -1364,8 +1418,7 @@ impl Art {
                 .filter(|(_, e)| {
                     (full || e.old)
                         && ctx.frame.saturating_sub(e.seen) > 1
-                        && Some(e.blur) != self.wall
-                        && Some(e.blur) != self.previous
+                        && e.backdrop.id().is_none_or(|id| Some(id) != self.wall && Some(id) != self.previous)
                 })
                 .min_by_key(|(_, e)| e.seen)
                 .map(|(key, _)| key.clone())
@@ -1373,9 +1426,12 @@ impl Art {
                 break;
             };
             let e = self.images.remove(&key).unwrap();
+            if !self.pending.contains(&key) {
+                self.requested.remove(&key);
+            }
             self.bytes -= e.bytes;
             ctx.remove_image(e.id);
-            ctx.remove_image(e.blur);
+            if let Some(id) = e.backdrop.id() { ctx.remove_image(id); }
         }
     }
     pub fn insert(
@@ -1398,7 +1454,11 @@ impl Art {
         let (w, h, bytes, avg, backdrop) = match data {
             Ok(data) => data,
             Err(gone) => {
-                self.full.remove(&u);
+                if self.images.contains_key(&u) {
+                    self.requested.insert(u.clone(), 0);
+                } else {
+                    self.requested.remove(&u);
+                }
                 self.failed.retain(|_, (t, gone)| *gone || ctx.time - *t <= 60.);
                 self.failed.insert(u, (ctx.time, gone));
                 return ctx.request_repaint();
@@ -1430,20 +1490,17 @@ impl Art {
         } else {
             ctx.time
         };
-        let light = brightest(&backdrop);
-        let edge = (backdrop.len() as f32 / 4.).sqrt() as u32;
         self.bytes += size;
         self.images.insert(
             u,
             ImageEntry {
                 bytes: size,
-                blur: ctx.add_image(edge, edge, backdrop),
+                backdrop: Backdrop::Pending(backdrop),
                 id: ctx.add_image(w, h, bytes),
                 avg,
                 born,
                 seen: ctx.frame,
                 aspect: w as f32 / h as f32,
-                light,
                 old: false,
             },
         );
@@ -1456,7 +1513,7 @@ impl Art {
             urls(art).find_map(|u| {
                 self.images.get_mut(&*u).map(|e| {
                     e.seen = ctx.frame;
-                    (e.blur, e.light)
+                    e.backdrop.resolve(ctx)
                 })
             })
         });
@@ -1787,6 +1844,15 @@ mod tests {
         assert_eq!(flow(&[], 4., 188.), []);
     }
     #[test]
+    fn cover_limit_scales_from_sidebar_to_full_player() {
+        assert_eq!(cover_limit(40.), 96);
+        assert_eq!(cover_limit(100.), 160);
+        assert_eq!(cover_limit(170.), 256);
+        assert_eq!(cover_limit(320.), COVER_PX);
+        assert_eq!(cover_limit(500.), 1280);
+    }
+
+    #[test]
     fn profile_photo_has_one_extra_slot_and_is_deduplicated() {
         let mut art = Art::default();
         for i in 0..MAX_PENDING_ART {
@@ -1974,7 +2040,11 @@ mod tests {
             let image = (1, 1, vec![0; 4], 0, vec![0; 80 * 80 * 4]);
             art.insert(&mut ctx, key.into(), Ok(image));
         }
-        art.wall = Some(art.images["wall"].blur);
+        assert!(art.images.values().all(|e| e.backdrop.id().is_none()));
+        let wall = &mut art.images.get_mut("wall").unwrap().backdrop;
+        let first = wall.resolve(&mut ctx);
+        assert_eq!(first, wall.resolve(&mut ctx));
+        art.wall = Some(first.0);
         ctx.frame += 3;
         art.images.get_mut("visible").unwrap().seen = ctx.frame - 1;
         art.images.get_mut("old").unwrap().bytes += ART_BUDGET;
@@ -1986,6 +2056,35 @@ mod tests {
         art.clear(&mut ctx);
         assert_eq!(art.bytes, 0);
         assert!(art.images.is_empty() && art.wall.is_none());
+    }
+
+    #[test]
+    fn pending_backdrops_can_be_evicted_without_a_wallpaper() {
+        let mut ctx = Context::new();
+        let mut art = Art::default();
+        for i in 0..=MAX_ART_IMAGES {
+            let image = (1, 1, vec![0; 4], 0, vec![255; 4]);
+            art.insert(&mut ctx, i.to_string(), Ok(image));
+            ctx.frame += 2;
+        }
+        assert_eq!(art.images.len(), MAX_ART_IMAGES);
+        assert!(!art.images.contains_key("0"));
+        assert_eq!(art.bytes, MAX_ART_IMAGES * 8);
+        assert!(art.images.values().all(|e| e.backdrop.id().is_none()));
+        art.clear(&mut ctx);
+        assert_eq!(art.bytes, 0);
+    }
+
+    #[test]
+    fn backdrop_brightness_matches_sorted_reference() {
+        for n in [1, 19, 20, 21, 80 * 80] {
+            let pixels: Vec<u8> = (0..n * 4).map(|i| (i * 43 + i / 13) as u8).collect();
+            let mut reference: Vec<f32> = pixels.chunks_exact(4).map(|p| {
+                0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+            }).collect();
+            reference.sort_by(f32::total_cmp);
+            assert_eq!(brightest(&pixels), reference[n * 19 / 20]);
+        }
     }
 
     #[test]

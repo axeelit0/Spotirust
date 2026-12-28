@@ -418,8 +418,17 @@ mod tests {
         let exe = dir.join("Spotirust.exe");
         fs::create_dir_all(&dir)?;
         let setup = tmp.join("Renamed.exe");
-        let payload = b"Portable test file, no trailer";
-        fs::write(&setup, [payload.as_slice(), TRAILER].concat())?;
+        // Release checks can exercise the exact installer without launching it.
+        let payload = if let Some(folder) = std::env::var_os("SPOTIRUST_TEST_PACKAGES") {
+            let base = PathBuf::from(folder);
+            let stem = format!("Spotirust-{CURRENT_VERSION}-windows-x86_64");
+            fs::copy(base.join(format!("{stem}-Setup.exe")), &setup)?;
+            fs::read(base.join(format!("{stem}.exe")))?
+        } else {
+            let data = b"Portable test file, no trailer";
+            fs::write(&setup, [data.as_slice(), TRAILER].concat())?;
+            data.to_vec()
+        };
         let mut locations = Locations {
             key: format!(r"Software\SpotirustTest-{id}"),
             menu: tmp.join("Start.lnk"),
@@ -448,7 +457,7 @@ mod tests {
             assert_eq!(fs::read(&desktop)?, b"foreign shortcut");
             assert_eq!(fs::read(&exe)?, b"old version");
             fs::remove_file(&desktop)?;
-            fs::write(&setup, payload)?;
+            fs::write(&setup, &payload)?;
             locations.install(&setup, &dir)?;
             assert_eq!(fs::read(&exe)?, payload);
             assert!(desktop.is_file());

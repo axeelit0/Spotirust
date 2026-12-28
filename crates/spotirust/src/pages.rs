@@ -269,18 +269,21 @@ fn playing_now(items: &[RecentItem], song: &str, list: &str) -> Option<usize> {
 }
 
 impl Desk {
-    pub fn page(&mut self, ui: &mut Ui, route: &Route, p: Option<&Page>) {
+    fn page(&mut self, ui: &mut Ui, route: &Route, page: Option<&Arc<Page>>) {
+        let p = page.map(Arc::as_ref);
         let covers = matches!((route, p), (Route::Home(_), _) | (_, Some(Page::Library(_) | Page::Search(..) | Page::Recent(_) | Page::Browse(_) | Page::User(_))));
-        let draw = |ui: &mut Ui| match (route, p) {
+        let draw = |ui: &mut Ui| match (route, page) {
             (Route::Settings, _) => self.settings(ui),
             (Route::Home(id), _) => self.home(ui, route, id, p),
             (_, None) => self.pending(ui, route),
-            (Route::Recents(from), Some(Page::Recent(r))) => self.recents(ui, *from, r),
-            (_, Some(p)) => match p {
+            (_, Some(shared)) => match shared.as_ref() {
+                Page::Recent(r) => {
+                    if let Route::Recents(from) = route { self.recents(ui, *from, r) }
+                }
                 Page::Library(_) => self.library_page(ui, route),
                 Page::Search(s) => self.results(ui, s),
                 Page::Browse(cards) => self.browse(ui, cards),
-                Page::List(_) | Page::Album(_) | Page::Artist(_) | Page::Track(_) | Page::Show(..) => self.collection(ui, p),
+                Page::List(_) | Page::Album(_) | Page::Artist(_) | Page::Track(_) | Page::Show(..) => self.collection(ui, shared),
                 Page::Episode(e) => self.episode(ui, e),
                 Page::User(u) => self.user(ui, route, u),
                 Page::Files(ts) => self.files(ui, ts),
@@ -341,7 +344,7 @@ impl Desk {
         &mut self,
         ui: &mut Ui,
         route: &Route,
-        p: Option<&Page>,
+        p: Option<&Arc<Page>>,
         area: Rect,
         insets: (f32, f32),
         fade: (f32, f32),
@@ -428,15 +431,17 @@ impl Desk {
 
     // ----- collections -----
 
-    fn collection(&mut self, ui: &mut Ui, p: &Page) {
+    fn collection(&mut self, ui: &mut Ui, page: &Arc<Page>) {
+        let p = page.as_ref();
         let mut liked_list = false;
-        let mut order: Option<Vec<usize>> = None;
+        let mut order = None;
         let mut sort_setting: Option<PlaylistSortSetting> = None;
         if let Page::List(l) = p {
             liked_list = l.uri == LIKED || l.uri == LIKED_SONGS_URI || self.route.uri() == LIKED;
             let sort = self.playlist_sort_for(&l.uri, liked_list);
             sort_setting = Some(sort);
-            order = Some(playlist_sort_order(&l.tracks, sort));
+            let cache = if self.v.rendering_old { &mut self.v.prev_order } else { &mut self.v.playlist_order };
+            order = cache.get(page, sort);
         }
         let Some(h) = Head::of(p) else { return };
         ui.spacing = 0.;
@@ -476,7 +481,7 @@ impl Desk {
             Page::List(l) => {
                 let picked = self.playlist_sort_control(ui, &l.uri, liked_list);
                 if Some(picked) != sort_setting {
-                    order = Some(playlist_sort_order(&l.tracks, picked));
+                    order = self.v.playlist_order.get(page, picked);
                 }
                 self.mix_tools(ui, l, own);
                 if !css::spotify() {
@@ -650,12 +655,13 @@ impl Desk {
     /// Play, shuffle, save and more, left-aligned in `a`. Its height is that of the play button.
     pub fn actions(&mut self, ui: &mut Ui, a: Rect, h: &Head, order: Option<&[usize]>) {
         let (name, uri, raw) = (h.rows.name, h.rows.uri, h.rows.tracks);
-        let ordered: Vec<Track>;
-        let ts: &[Track] = if let Some(o) = order {
-            ordered = o.iter().filter_map(|&i| raw.get(i).cloned()).collect();
-            &ordered
-        } else {
-            raw
+        // Sorting is a view. Materialize the playback queue only on a click.
+        let count = order.map_or(raw.len(), |o| o.len());
+        let queue = || -> std::borrow::Cow<'_, [Track]> {
+            match order {
+                Some(o) => std::borrow::Cow::Owned(o.iter().filter_map(|&i| raw.get(i).cloned()).collect()),
+                None => std::borrow::Cow::Borrowed(raw),
+            }
         };
         let on = self.audio.is_context_active(uri);
         let (flat, z) = (css::spotify(), a.height());
@@ -663,26 +669,32 @@ impl Desk {
         // Buttons without words, and the step from one to the next.
         let (side, step) = if flat { (48., 52.) } else { (40., 44.) };
         let mut x = 0.;
-        if !ts.is_empty() {
+        if count > 0 {
             let pressed = if flat && self.mixes(uri) {
                 mixer::mix_play(ui, mid(0., z, z), on && self.audio.is_playing(), on && self.audio.audio_loading)
             } else {
                 play(ui, "context", mid(0., z, z), on && self.audio.is_playing(), on && self.audio.audio_loading)
             };
             if pressed {
-                if on { self.toggle() } else { self.start(name, uri, ts, 0) }
+                if on { self.toggle() } else { self.start(name, uri, &queue(), 0) }
             }
             x = z + if flat { 20. } else { 14. };
             // Episodes have an order, and one song has nothing to shuffle.
-            if ts.len() > 1 && !uri.starts_with("spotify:show:") {
+            if count > 1 && !uri.starts_with("spotify:show:") {
                 if icon(ui, "random", mid(x - 4., side, side), Icon::Shuffle, tr("Shuffle"), on && self.audio.shuffle) {
                     if on {
                         self.toggle_shuffle_active()
-                    } else if flat && self.mixes(uri) {
-                        self.request_mix_action(mixer::MixAction::ShuffleList(name.into(), uri.into(), ts.to_vec(), ui.ctx.frame as usize % ts.len()), ui.ctx);
                     } else {
-                        self.player.set_shuffle(true);
-                        self.start(name, uri, ts, ui.ctx.frame as usize % ts.len())
+                        let ts = queue();
+                        if ts.len() > 1 {
+                            let index = ui.ctx.frame as usize % ts.len();
+                            if flat && self.mixes(uri) {
+                                self.request_mix_action(mixer::MixAction::ShuffleList(name.into(), uri.into(), ts.into_owned(), index), ui.ctx);
+                            } else {
+                                self.player.set_shuffle(true);
+                                self.start(name, uri, &ts, index)
+                            }
+                        }
                     }
                 }
                 x += if flat { step } else { 46. }

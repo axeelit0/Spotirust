@@ -460,6 +460,7 @@ pub fn plan(a: &Song, b: &Song, chosen: Option<&Transition>) -> Option<Blend> {
         echo_feedback,
         echo_cut,
         echo_handoff_ms: 0,
+        outgoing_beat_ms: 0,
         reverb_amount,
         reverb_cut,
         reverb_centre,

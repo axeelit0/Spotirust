@@ -147,7 +147,7 @@ impl Walk {
         self.press(p);
     }
     fn settings_tab(&mut self, label: &str) {
-        if [tr("Lyrics"), tr("Equalizer"), tr("AutoMix · Beta")].contains(&label)
+        if [tr("Lyrics"), tr("Equalizer"), tr("AutoMix")].contains(&label)
             && !matches!(self.desk().v.settings_tab, SettingsTab::Playback | SettingsTab::Lyrics | SettingsTab::Equalizer | SettingsTab::AutoMix)
         {
             self.press(self.top(tr("Playback")));
@@ -451,7 +451,7 @@ async fn automix_follows_queue() {
     i18n::set(Language::Spanish);
     w.desk().extra.language = Some(Language::Spanish);
     w.go(Route::Settings).await;
-    w.settings_tab("AutoMix · Beta");
+    w.settings_tab("AutoMix");
     w.wait().await;
     w.save("automix-preview");
     #[cfg(windows)]
@@ -515,7 +515,7 @@ async fn automix_follows_queue() {
     // Queue a tempo change large enough that a continuous beat match would sound warped.
     let other = &tracks[3];
     let mut grid = fixture::grid(&other.uri);
-    grid.beats = (0..other.duration_ms / 625).map(|i| ((i * 625) as u32, i % 4 == 0)).collect();
+    grid.beats = (0..other.duration_ms / 680).map(|i| ((i * 680) as u32, i % 4 == 0)).collect();
     w.desk().mixer.grids.insert(other.uri.clone(), Some(Arc::new(grid)));
     w.desk().player.seek_ms(15_000);
     w.desk().player.play_next(other.clone());
@@ -523,7 +523,7 @@ async fn automix_follows_queue() {
     let (_, pair, echo) = w.desk().mixer.sent.clone().expect("echo handover");
     assert_eq!(pair[1], other.uri);
     assert!(echo.echo_handoff_ms > 0);
-    assert_eq!(echo.speed, 1.);
+    assert_eq!((echo.speed, echo.glide_ms, echo.bars), (1., 0, 0));
     w.save("automix-echo");
     #[cfg(windows)]
     if std::env::var_os("SPOTIRUST_TEST_EXE").is_some() {
@@ -1966,7 +1966,7 @@ async fn settings_tabs_and_volume() {
             ("About", SettingsTab::About),
             ("Equalizer", SettingsTab::Equalizer),
             ("Lyrics", SettingsTab::Lyrics),
-            ("AutoMix · Beta", SettingsTab::AutoMix),
+            ("AutoMix", SettingsTab::AutoMix),
             ("General", SettingsTab::General),
             ("Playback", SettingsTab::Playback),
         ] {
@@ -2063,7 +2063,7 @@ async fn settings_tabs_and_volume() {
         assert!(w.desk().audio.volume > 0.);
         w.save(&format!("volume-released-{tag}"));
         assert!(w.find(tr("Crossfade")).is_none());
-        w.settings_tab("AutoMix · Beta");
+        w.settings_tab("AutoMix");
         w.wait().await;
         assert!(!w.desk().extra.automix);
         let fade = w.top(tr("Crossfade"));

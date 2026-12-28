@@ -108,7 +108,7 @@ impl Gpu {
             required_features: features,
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             // The preset for low usage grows its blocks to 64 MB, of which a third stayed empty.
-            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(16 << 20) },
+            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(8 << 20) },
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics device: {e}"))?;
@@ -281,12 +281,46 @@ struct Capture {
     first: u32,
 }
 
+/// Remove complete strips already filtered from this pass's scene. All
+/// coordinates are PAD-aligned, so these edges stay exact at every mip.
+/// The per-level resume bound clips every scene read to the same half-plane.
+fn trim_filtered(mut r: [u32; 4], earlier: &[(u32, u32, u32, u32, u32)]) -> [u32; 4] {
+    for &(left, top, right, bottom, first) in earlier {
+        if first != 1 { continue; }
+        let [x0, y0, x1, y1] = r;
+        if top <= y0 && bottom >= y1 {
+            if left <= x0 {
+                r[0] = right.clamp(x0, x1);
+            } else if right >= x1 {
+                r[2] = left.min(x1);
+            }
+        } else if left <= x0 && right >= x1 {
+            if top <= y0 {
+                r[1] = bottom.clamp(y0, y1);
+            } else if bottom >= y1 {
+                r[3] = top.min(y1);
+            }
+        }
+        if r[0] == r[2] || r[1] == r[3] { break; }
+    }
+    r
+}
+
 /// Adds `c` to a list of captures, merged with the ones it touches. Glass far
 /// apart gets separate captures, so two small controls in opposite corners do
 /// not copy the whole window between them.
 fn add_capture(list: &mut Vec<Capture>, c: Capture) {
     let mut c = c;
-    while let Some(i) = list.iter().position(|o| o.rect.grow(PAD as f32).intersects(&c.rect)) {
+    while let Some(i) = list.iter().position(|o| {
+        if !o.rect.grow(PAD as f32).intersects(&c.rect) {
+            return false;
+        }
+        // A sidebar meeting a bottom player makes an L, not a full screen.
+        // Both regions sample the same scene directly, so their overlap is
+        // identical. Keep sharp copies merged to protect their filter margins.
+        o.first == 0 || c.first == 0 || list.len() >= 12 ||
+            o.rect.union(&c.rect).area() <= 1.08 * (o.rect.area() + c.rect.area())
+    }) {
         let o = list.swap_remove(i);
         c = Capture { rect: c.rect.union(&o.rect), first: c.first.min(o.first) };
     }
@@ -312,13 +346,15 @@ fn first_level(g: &GlassInst, probe: Option<[f32; 4]>) -> u32 {
 
 /// The mip level a glass element reads its blur from, and how far around its
 /// body it reads the backdrop.
-fn glass_reach(g: &GlassInst, b: &Px, probe: bool, ppp: f32) -> (u32, f32) {
+fn glass_reach(g: &GlassInst, b: &Px, probe: bool, ppp: f32, quality: u32) -> (u32, f32) {
     let half = (b.x1 - b.x0).min(b.y1 - b.y0) * 0.5;
     let mut r = g.blur;
-    if g.light_spill > 0.0 {
+    if quality < 2 && g.light_spill > 0.0 {
         r = r.max(14.0 * ppp);
     }
-    if g.shadow > 0.0 && g.shadow_tint > 0.0 {
+    // Match the shadow removal in render(). Its wide sample can otherwise
+    // force a full-window capture even for a small strip of moving content.
+    if quality == 0 && g.shadow > 0.0 && g.shadow_tint > 0.0 {
         r = r.max((half * 1.6).max(10.0 * ppp));
     }
     if g.dark_edge > 0.0 {
@@ -384,6 +420,30 @@ fn shape_extent(s: &ShapeInst) -> Px {
     }
 }
 
+// A mask contributes exactly one throughout its flat interior. Keep the
+// original chain whenever a corner, feather or inverted mask could matter.
+// The extra pixel covers edge_aa and fractional clip coordinates.
+fn inside_masks(data: &DrawData, mut index: u32, bounds: Px) -> bool {
+    if index == 0 { return true; }
+    for _ in 0..8 {
+        let Some(m) = data.masks.get(index as usize - 1) else { return false };
+        let [left, top, right, bottom] = m.rect;
+        let [rx, ry] = m.radius;
+        let [l, t, r, b] = m.feather;
+        if m.invert > 0.5
+            || bounds.x0 < left + rx.max(l).max(0.) + 1.
+            || bounds.y0 < top + ry.max(t).max(0.) + 1.
+            || bounds.x1 > right - rx.max(r).max(0.) - 1.
+            || bounds.y1 > bottom - ry.max(b).max(0.) - 1.
+        {
+            return false;
+        }
+        index = m.parent;
+        if index == 0 { return true; }
+    }
+    false
+}
+
 /// FNV-1a over 32 bit words.
 fn hash_bytes(h: u64, bytes: &[u8]) -> u64 {
     let mut h = h;
@@ -395,7 +455,72 @@ fn hash_bytes(h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-const DAMAGE_TILE: f32 = 32.0;
+const DAMAGE_TILE: f32 = PAD as f32;
+
+/// Coverage of changed tiles along each axis. A single cut keeps scissors
+/// disjoint (important for alpha blending) and limits extra submissions.
+/// Include merged backdrop captures, since their source must be fresh before
+/// the first blur pass even if the glass only covers part of the rectangle.
+#[derive(Default)]
+struct Bands {
+    rows: Vec<Px>,
+    cols: Vec<Px>,
+    suffix: Vec<Px>,
+}
+
+impl Bands {
+    fn reset(&mut self, w: usize, h: usize) {
+        self.rows.clear();
+        self.cols.clear();
+        self.rows.resize(h, Px::NONE);
+        self.cols.resize(w, Px::NONE);
+    }
+
+    fn include(&mut self, r: Px) {
+        if r.empty() { return; }
+        let step = DAMAGE_TILE;
+        let x0 = (r.x0 / step) as usize;
+        let y0 = (r.y0 / step) as usize;
+        let x1 = ((r.x1 / step).ceil() as usize).min(self.cols.len());
+        let y1 = ((r.y1 / step).ceil() as usize).min(self.rows.len());
+        for y in y0..y1 {
+            let band = Px { y0: y as f32 * step, y1: (y + 1) as f32 * step, ..r };
+            self.rows[y] = self.rows[y].union(&band);
+        }
+        for x in x0..x1 {
+            let band = Px { x0: x as f32 * step, x1: (x + 1) as f32 * step, ..r };
+            self.cols[x] = self.cols[x].union(&band);
+        }
+    }
+
+    fn split(&mut self, area: Px) -> [Px; 2] {
+        let mut best = [area, Px::NONE];
+        // Avoid replaying batches just to save a narrow sliver.
+        let mut cost = area.area() - (area.area() * 0.06).max(16_384.);
+        if cost <= 0. { return best; }
+        for bands in [&self.rows, &self.cols] {
+            self.suffix.resize(bands.len() + 1, Px::NONE);
+            self.suffix[bands.len()] = Px::NONE;
+            for (i, band) in bands.iter().enumerate().rev() {
+                self.suffix[i] = self.suffix[i + 1].union(band);
+            }
+            let mut prefix = Px::NONE;
+            for (i, band) in bands.iter().enumerate() {
+                prefix = prefix.union(band);
+                let rest = self.suffix[i + 1];
+                if prefix.empty() || rest.empty() { continue; }
+                let a = prefix.align(PAD as f32).intersect(&area);
+                let b = rest.align(PAD as f32).intersect(&area);
+                let pixels = a.area() + b.area();
+                if pixels < cost && !a.intersects(&b) {
+                    cost = pixels;
+                    best = [a, b];
+                }
+            }
+        }
+        best
+    }
+}
 
 /// Finds the part of the window that changed since the last frame, and the
 /// glass that has to read its backdrop again.
@@ -408,6 +533,11 @@ const DAMAGE_TILE: f32 = 32.0;
 /// changed.
 #[derive(Default)]
 struct Damage {
+    bands: Bands,
+    /// Previous layer below the first glass pass. The hashes describe the
+    /// source pixels already filtered into that pass's persistent mip chain.
+    base: Vec<u64>,
+    reuse_left: f32,
     w: usize,
     h: usize,
     tiles: Vec<u64>,
@@ -470,7 +600,9 @@ impl Damage {
             self.valid = false;
         }
         let mut gh = hash_bytes(0, bytemuck::cast_slice(&data.clear));
-        gh = hash_bytes(gh, bytemuck::cast_slice(&data.light));
+        // Scrolling moves the virtual light. Only glass.wgsl reads it.
+        // Its own backdrop stays valid; glass above it sees the new light.
+        let light = hash_bytes(0, bytemuck::cast_slice(&data.light));
         gh = hash_bytes(gh, bytemuck::bytes_of(&data.ppp));
         if gh != self.globals {
             self.globals = gh;
@@ -493,7 +625,21 @@ impl Damage {
         let mut moved = std::mem::take(&mut self.moved);
         dirty.clear();
         moved.clear();
+        self.reuse_left = 0.;
         for (level, pass) in plan.passes.iter().enumerate() {
+            if level == 1 {
+                if self.valid && self.base.len() == self.tiles.len() {
+                    let mut left = w;
+                    for (a, b) in self.tiles.chunks_exact(w).zip(self.base.chunks_exact(w)) {
+                        if let Some(x) = a[..left].iter().zip(b).position(|(a, b)| a != b) {
+                            left = x;
+                        }
+                        if left == 0 { break; }
+                    }
+                    self.reuse_left = left as f32 * DAMAGE_TILE;
+                }
+                self.base.clone_from(&self.tiles);
+            }
             // What the glass of this pass reads: the passes before it.
             looks.clear();
             for u in &pass.glass {
@@ -501,14 +647,22 @@ impl Damage {
                 let shapes = &data.gshapes[g.shape_start as usize..(g.shape_start + g.shape_count) as usize];
                 let look = hash_bytes(mask(&self.masks, g.mask), bytemuck::bytes_of(g));
                 let look = hash_bytes(look, bytemuck::cast_slice(shapes));
+                let look = hash_bytes(look, bytemuck::bytes_of(&[u.first, u.lod]));
                 let key = (look, self.read(&u.reads), level as u32);
                 let i = self.inputs.len();
                 let again = !self.valid
                     || self.prev_inputs.get(i) != Some(&key)
                     || moved.iter().any(|m| m.intersects(&u.reads));
+                if level == 1 && again && self.reuse_left > u.reads.x0 {
+                    let same = self.prev_inputs.get(i).is_some_and(|old| old.0 == look && old.2 == 1);
+                    let unchanged = same && u.first == 1 && u.lod > 0;
+                    if !unchanged {
+                        self.reuse_left = self.reuse_left.min(u.reads.x0);
+                    }
+                }
                 dirty.push(again);
                 self.inputs.push(key);
-                looks.push(look);
+                looks.push(look ^ light);
             }
             let first = dirty.len() - pass.glass.len();
             for (k, u) in pass.glass.iter().enumerate() {
@@ -519,7 +673,7 @@ impl Damage {
             let mut k = 0;
             for item in &pass.items {
                 match *item {
-                    Item::Shapes { start, end, image } => {
+                    Item::Shapes { start, end, image, .. } => {
                         for s in &plan.shapes[start as usize..end as usize] {
                             let r = shape_extent(s).intersect(&Px::new(s.clip)).intersect(&screen);
                             if !r.empty() {
@@ -542,7 +696,9 @@ impl Damage {
         std::mem::swap(&mut self.tiles, &mut self.prev);
         self.looks = looks;
         self.moved = moved;
+        self.bands.reset(w, h);
         if !self.valid {
+            self.bands.include(screen);
             self.valid = true;
             self.dirty = dirty;
             return Some(Found { area: screen });
@@ -552,7 +708,10 @@ impl Damage {
             for x in 0..w {
                 if self.tiles[y * w + x] != self.prev[y * w + x] {
                     let (fx, fy) = (x as f32 * DAMAGE_TILE, y as f32 * DAMAGE_TILE);
-                    area = area.union(&Px { x0: fx, y0: fy, x1: fx + DAMAGE_TILE, y1: fy + DAMAGE_TILE });
+                    let tile = Px { x0: fx, y0: fy, x1: fx + DAMAGE_TILE, y1: fy + DAMAGE_TILE };
+                    self.bands.rows[y] = self.bands.rows[y].union(&tile);
+                    self.bands.cols[x] = self.bands.cols[x].union(&tile);
+                    area = area.union(&tile);
                 }
             }
         }
@@ -562,6 +721,7 @@ impl Damage {
             for u in &pass.glass {
                 if dirty[i] {
                     area = area.union(&u.reads).union(&u.drawn);
+                    self.bands.include(u.drawn);
                 }
                 i += 1;
             }
@@ -576,7 +736,7 @@ impl Damage {
 
 #[derive(Clone, Copy, Debug)]
 enum Item {
-    Shapes { start: u32, end: u32, image: ImageId },
+    Shapes { start: u32, end: u32, image: ImageId, bounds: Px },
     Glass(u32),
 }
 
@@ -719,7 +879,36 @@ struct Timing {
     large: bool,
 }
 
+// A flattened, full-resolution wallpaper below the scrollable content.
+// Only cache consecutive full-window primitives with no masks or time input.
+struct Wallpaper {
+    key: u64,
+    view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+    images: Vec<ImageId>,
+}
+
+fn wallpaper_key(plan: &Plan, globals: u64, w: u32, h: u32) -> Option<(u64, u32)> {
+    let mut key = globals;
+    let mut count = 0;
+    'items: for item in &plan.passes.first()?.items {
+        let Item::Shapes { start, end, image, .. } = *item else { break };
+        for i in start..end {
+            let s = &plan.shapes[i as usize];
+            let covers = |r: [f32; 4]| r[0] <= 0. && r[1] <= 0. && r[2] >= w as f32 - 1. && r[3] >= h as f32 - 1.;
+            if count == 4 || !matches!(s.kind, 0 | 3) || s.mask != 0 || !covers(s.rect) || !covers(s.clip) {
+                break 'items;
+            }
+            key = hash_bytes(key ^ image.0 as u64, bytemuck::bytes_of(s));
+            count += 1;
+        }
+    }
+    (count >= 2).then_some((key, count))
+}
+
 struct Targets {
+    wallpaper: Option<Wallpaper>,
+    candidate: Option<u64>,
     size: (u32, u32),
     tex: (u32, u32),
     scene: wgpu::Texture,
@@ -738,6 +927,7 @@ struct Targets {
 /// What the glass of one pass reads: the scene up to that pass, blurred into
 /// a mip chain.
 struct Level {
+    first: u32,
     backdrop: wgpu::Texture,
     mip_views: Vec<wgpu::TextureView>,
     mip_groups: Vec<wgpu::BindGroup>,
@@ -749,6 +939,7 @@ struct Growable {
     buffer: wgpu::Buffer,
     label: &'static str,
 }
+
 
 impl Growable {
     fn new(device: &wgpu::Device, label: &'static str, size: u64) -> Self {
@@ -782,9 +973,12 @@ pub struct Renderer {
     queue: wgpu::Queue,
     shape_pipe: wgpu::RenderPipeline,
     glass_pipe: wgpu::RenderPipeline,
+    frosted_pipe: wgpu::RenderPipeline,
+    fine_pipe: wgpu::RenderPipeline,
     half_pipe: wgpu::RenderPipeline,
     blur_pipe: wgpu::RenderPipeline,
     present_pipe: wgpu::RenderPipeline,
+    restore_pipe: wgpu::RenderPipeline,
     stats_pipe: wgpu::ComputePipeline,
     shape_layout: wgpu::BindGroupLayout,
     glass_layout: wgpu::BindGroupLayout,
@@ -912,7 +1106,7 @@ impl Renderer {
             ],
         );
         let atlas_layout = layout("atlas", &[texture(0, fr), texture(1, fr)]);
-        let image_layout = layout("image", &[texture(0, fr)]);
+        let image_layout = layout("image", &[texture(0, vf)]);
         let backdrop_layout = layout("backdrop", &[texture(0, fr)]);
         let blur_layout = layout("blur", &[texture(0, fr), sampler_entry(1, fr)]);
         let stats_layout = layout(
@@ -1007,6 +1201,8 @@ impl Renderer {
             &[],
         );
         let remaining = || {
+            let frosted = pipe("frosted", &glass_pl, &glass_mod, ("vs", "fs"),
+                TriangleStrip, SCENE_FORMAT, Some(premultiplied), &[("frosted", 1.0)]);
             let blur_pl = pipe_layout(&[Some(&blur_layout)]);
             let blur_pipe =
                 pipe("blur", &blur_pl, &blur_mod, ("vs", "fs"), TriangleList, SCENE_FORMAT, None, &[]);
@@ -1020,7 +1216,11 @@ impl Renderer {
                 compilation_options: Default::default(),
                 cache: None,
             });
-            (blur_pipe, present_pipe, stats_pipe)
+            let restore_pipe =
+                pipe("restore", &blur_pl, &blur_mod, ("vs", "restore"), TriangleList, SCENE_FORMAT, None, &[]);
+            let fine = pipe("frosted bicubic", &glass_pl, &glass_mod, ("vs", "fs"),
+                TriangleStrip, SCENE_FORMAT, Some(premultiplied), &[("frosted", 1.0), ("fine", 1.0)]);
+            (blur_pipe, present_pipe, stats_pipe, restore_pipe, frosted, fine)
         };
         // DX12 compiles these independent shaders synchronously. Limit startup
         // concurrency and keep the serial path for small machines.
@@ -1039,7 +1239,7 @@ impl Renderer {
             };
         #[cfg(not(windows))]
         let (shape_pipe, glass_pipe, half_pipe, rest) = (shape(), glass(), half(), remaining());
-        let (blur_pipe, present_pipe, stats_pipe) = rest;
+        let (blur_pipe, present_pipe, stats_pipe, restore_pipe, frosted_pipe, fine_pipe) = rest;
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear"),
@@ -1115,9 +1315,12 @@ impl Renderer {
             queue,
             shape_pipe,
             glass_pipe,
+            frosted_pipe,
+            fine_pipe,
             half_pipe,
             blur_pipe,
             present_pipe,
+            restore_pipe,
             stats_pipe,
             shape_layout,
             glass_layout,
@@ -1208,6 +1411,12 @@ impl Renderer {
     }
 
     pub(crate) fn upload_image(&mut self, u: crate::context::ImageUpload) {
+        if let Some(t) = &mut self.targets
+            && t.wallpaper.as_ref().is_some_and(|bg| bg.images.contains(&u.id))
+        {
+            t.wallpaper = None;
+            self.damage.valid = false;
+        }
         let Some(data) = u.nv12 else {
             // Surviving startup images may have gaps in their IDs.
             let next = self.next_image;
@@ -1248,7 +1457,8 @@ impl Renderer {
     /// Upload an RGBA8 image (not premultiplied).
     pub fn add_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> ImageId {
         assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
-        let levels = 32 - w.max(h).max(1).leading_zeros();
+        // Stop near 8 px instead of staging three tiny uploads for every texture.
+        let levels = (32 - w.max(h).max(1).leading_zeros()).saturating_sub(3).max(1);
         let t = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1284,6 +1494,12 @@ impl Renderer {
     }
 
     pub fn remove_image(&mut self, id: ImageId) {
+        if let Some(t) = &mut self.targets
+            && t.wallpaper.as_ref().is_some_and(|bg| bg.images.contains(&id))
+        {
+            t.wallpaper = None;
+            self.damage.valid = false;
+        }
         if id.0 != 0 {
             self.images.remove(&id.0);
         }
@@ -1388,6 +1604,8 @@ impl Renderer {
         // New textures hold nothing yet.
         self.damage.valid = false;
         self.targets = Some(Targets {
+            wallpaper: None,
+            candidate: None,
             size: (w, h),
             tex,
             scene,
@@ -1438,16 +1656,18 @@ impl Renderer {
 
     /// Makes the backdrop of pass `pass`. Each pass with glass keeps its own,
     /// so glass that reads nothing new keeps what it captured before.
-    fn ensure_level(&mut self, pass: usize) {
+    fn ensure_level(&mut self, pass: usize, first: u32) {
         let t = self.targets.as_ref().expect("targets exist");
-        if t.levels.get(pass).is_some_and(Option::is_some) {
+        // A sharp chain can also serve blurred reads. Avoid reallocating
+        // it as menus open and close. Upgrade before any sharp reads.
+        if t.levels.get(pass).and_then(Option::as_ref).is_some_and(|lv| lv.first <= first) {
             return;
         }
         let d = &self.device;
         let backdrop = d.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop"),
-            size: wgpu::Extent3d { width: t.tex.0, height: t.tex.1, depth_or_array_layers: 1 },
-            mip_level_count: MIPS,
+            size: wgpu::Extent3d { width: t.tex.0 >> first, height: t.tex.1 >> first, depth_or_array_layers: 1 },
+            mip_level_count: MIPS - first,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: SCENE_FORMAT,
@@ -1457,7 +1677,7 @@ impl Renderer {
             view_formats: &[],
         });
         let full = backdrop.create_view(&Default::default());
-        let mip_views: Vec<_> = (0..MIPS)
+        let mip_views: Vec<_> = (0..MIPS - first)
             .map(|i| {
                 backdrop.create_view(&wgpu::TextureViewDescriptor {
                     base_mip_level: i,
@@ -1493,7 +1713,7 @@ impl Renderer {
                 },
             ],
         });
-        let level = Level { backdrop, mip_views, mip_groups, glass_group, stats_group };
+        let level = Level { first, backdrop, mip_views, mip_groups, glass_group, stats_group };
         let t = self.targets.as_mut().expect("targets exist");
         while t.levels.len() <= pass {
             t.levels.push(None);
@@ -1506,7 +1726,7 @@ impl Renderer {
     /// Frees the backdrops of passes that have had no glass for a while. Each is as large as the
     /// window, and a menu over a dialog needs several that the window alone does not.
     fn release_levels(&mut self, plan: &Plan) {
-        const KEEP: std::time::Duration = std::time::Duration::from_secs(10);
+        const KEEP: std::time::Duration = std::time::Duration::from_secs(4);
         let levels = &mut self.targets.as_mut().expect("targets exist").levels;
         let spare = |i: usize| plan.passes.get(i).is_none_or(|p| p.glass.is_empty());
         if !levels.iter().enumerate().any(|(i, l)| l.is_some() && spare(i)) {
@@ -1531,12 +1751,12 @@ impl Renderer {
     #[cfg(test)]
     fn plan(data: &DrawData, screen: Px, grid: &mut Grid) -> Plan {
         let mut plan = Plan::default();
-        Self::plan_into(data, screen, grid, &mut plan);
+        Self::plan_into(data, screen, grid, &mut plan, 0);
         plan
     }
 
     /// Plans into `plan`, reusing what it holds from the last frame.
-    fn plan_into(data: &DrawData, screen: Px, grid: &mut Grid, plan: &mut Plan) {
+    fn plan_into(data: &DrawData, screen: Px, grid: &mut Grid, plan: &mut Plan, quality: u32) {
         grid.reset(screen);
         let Plan { passes, shapes, pass_shapes, spare } = plan;
         for mut p in passes.drain(..) {
@@ -1577,8 +1797,11 @@ impl Renderer {
                         list.push(*s);
                         let pass = &mut passes[level as usize];
                         match pass.items.last_mut() {
-                            Some(Item::Shapes { end, image: im, .. }) if *im == image => *end = at + 1,
-                            _ => pass.items.push(Item::Shapes { start: at, end: at + 1, image }),
+                            Some(Item::Shapes { end, image: im, bounds, .. }) if *im == image => {
+                                *end = at + 1;
+                                *bounds = bounds.union(&r);
+                            }
+                            _ => pass.items.push(Item::Shapes { start: at, end: at + 1, image, bounds: r }),
                         }
                     }
                 }
@@ -1587,7 +1810,10 @@ impl Renderer {
                     let body = glass_body(data, g);
                     let clip = Px::new(g.clip).intersect(&screen);
                     let b = body.grow(1.0).intersect(&clip);
-                    let drawn = Px::new(g.bounds).intersect(&clip);
+                    let mut drawn = Px::new(g.bounds).intersect(&clip);
+                    if quality >= 1 && g.shadow > 0. {
+                        drawn = drawn.intersect(&body.grow(2.0 + g.fuse * 0.3));
+                    }
                     if b.empty() || drawn.empty() {
                         continue;
                     }
@@ -1601,7 +1827,7 @@ impl Renderer {
                     grow(level as usize, passes, spare, pass_shapes);
                     let pass = &mut passes[level as usize];
                     pass.items.push(Item::Glass(index));
-                    let (lod, reach) = glass_reach(g, &b, probe != u32::MAX, data.ppp);
+                    let (lod, reach) = glass_reach(g, &b, probe != u32::MAX, data.ppp, quality);
                     let reads = b.grow(reach).intersect(&screen);
                     let first = first_level(g, data.probes.get(probe as usize).map(|p| p.1));
                     pass.glass.push(GlassUse { index, probe, drawn, reads, lod, first });
@@ -1698,6 +1924,15 @@ impl Renderer {
     }
 
     pub fn render(&mut self, data: &DrawData, target: &wgpu::TextureView, w: u32, h: u32) {
+        self.render_to(data, w, h, false, || Some(target.clone()));
+    }
+
+    // Only application-requested refreshes may reuse the displayed frame.
+    // Expose, resize and offscreen rendering always require a fresh target.
+    pub(crate) fn render_to(
+        &mut self, data: &DrawData, w: u32, h: u32, allow_skip: bool,
+        acquire: impl FnOnce() -> Option<wgpu::TextureView>,
+    ) -> bool {
         self.set_quality(data.quality);
         self.ensure_targets(w, h);
         let (dev, q) = (self.device.clone(), self.queue.clone());
@@ -1705,12 +1940,15 @@ impl Renderer {
         let screen = Px { x0: 0.0, y0: 0.0, x1: tex.0 as f32, y1: tex.1 as f32 };
         let mut grid = std::mem::take(&mut self.grid);
         let mut plan = std::mem::take(&mut self.plan);
-        Self::plan_into(data, screen, &mut grid, &mut plan);
+        Self::plan_into(data, screen, &mut grid, &mut plan, self.quality_step());
         self.grid = grid;
         // Backdrops for the passes with glass. A new one makes the frame full.
         for (pi, pass) in plan.passes.iter().enumerate() {
             if !pass.glass.is_empty() {
-                self.ensure_level(pi);
+                // Blurred passes already build mip 1 directly from the
+                // scene. Omit the unreferenced full-resolution allocation.
+                let compact = !self.full_redraw && pass.glass.iter().all(|u| u.first == 1 && u.lod > 0);
+                self.ensure_level(pi, u32::from(compact));
             }
         }
         self.release_levels(&plan);
@@ -1721,32 +1959,23 @@ impl Renderer {
             Some(f) => f.area,
             None => Px { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
         };
+        if area.empty() && allow_skip {
+            self.plan = plan;
+            self.frame_stats = FrameStats {
+                gpu_ms: self.frame_stats.gpu_ms,
+                quality: Quality::from_step(self.quality_step()),
+                ..Default::default()
+            };
+            return true;
+        }
+        let Some(target) = acquire() else {
+            self.plan = plan;
+            self.damage.valid = false;
+            return false;
+        };
         let dirty = std::mem::take(&mut self.damage.dirty);
         let mut sc = std::mem::take(&mut self.scratch);
         let nothing = area.empty();
-        let whole =
-            !nothing && area.x0 <= 0.0 && area.y0 <= 0.0 && area.x1 >= screen.x1 && area.y1 >= screen.y1;
-        // A part of the window is cleared by a rectangle in the clear color,
-        // drawn first in the first pass.
-        let clear = (!whole && !nothing).then(|| {
-            let c = data.clear;
-            let r = area.grow(4.0);
-            plan.shapes.push(ShapeInst {
-                rect: [r.x0, r.y0, r.x1, r.y1],
-                uv: [0.0; 4],
-                color: [c[0], c[1], c[2], 1.0],
-                color2: [c[0], c[1], c[2], 1.0],
-                radius: [0.0; 2],
-                stroke: 0.0,
-                soft: 0.0,
-                clip: [r.x0, r.y0, r.x1, r.y1],
-                kind: 0,
-                mask: 0,
-                power: 2.0,
-                pad: 0.0,
-            });
-            plan.shapes.len() as u32 - 1
-        });
 
         // The insides drawn at half resolution, each composited by a shape.
         let mut glasses = std::mem::take(&mut self.glass_scratch);
@@ -1827,7 +2056,53 @@ impl Renderer {
             probe_ranges.push(first..probe_list.len() as u32);
         }
 
+        // The first filter samples one pixel past its input. Leave a guard
+        // tile; coarser levels still see the full, continuous first mip.
+        let resume = (self.damage.reuse_left as u32 / PAD).saturating_sub(1) * PAD;
+        for (pi, range) in capture_ranges.iter().enumerate() {
+            for cap in &captures[range.clone()] {
+                let mut src = cap.rect;
+                if pi == 1 && cap.first == 1 {
+                    src.x0 = src.x0.max(resume.saturating_sub(PAD) as f32);
+                }
+                self.damage.bands.include(src);
+            }
+        }
+        let covered = self.damage.bands.rows.iter().fold(Px::NONE, |a, b| a.union(b));
+        let area = if covered.empty() { area } else { covered.align(PAD as f32).intersect(&area) };
+        let regions = self.damage.bands.split(area);
+        let pixels = regions[0].area() + regions[1].area();
+        let whole = !nothing && regions[1].empty() && area.area() == screen.area();
+        // A part of the window is cleared by a rectangle in the clear color,
+        // drawn first in the first pass.
+        let clear = (!whole && !nothing).then(|| {
+            let c = data.clear;
+            let r = area.grow(4.0);
+            plan.shapes.push(ShapeInst {
+                rect: [r.x0, r.y0, r.x1, r.y1],
+                uv: [0.0; 4],
+                color: [c[0], c[1], c[2], 1.0],
+                color2: [c[0], c[1], c[2], 1.0],
+                radius: [0.0; 2],
+                stroke: 0.0,
+                soft: 0.0,
+                clip: [r.x0, r.y0, r.x1, r.y1],
+                kind: 0,
+                mask: 0,
+                power: 2.0,
+                pad: 0.0,
+            });
+            plan.shapes.len() as u32 - 1
+        });
         let masks_new = self.masks.write(&dev, &q, &data.masks);
+        // Keep the original masks for damage tracking and for the reference render.
+        if !self.full_redraw {
+            for s in &mut plan.shapes {
+                if s.mask != 0 && inside_masks(data, s.mask, shape_extent(s).intersect(&Px::new(s.clip))) {
+                    s.mask = 0;
+                }
+            }
+        }
         if self.shapes.write(&dev, &q, &plan.shapes) | masks_new {
             self.shape_group = Self::group4(
                 &dev,
@@ -1847,6 +2122,50 @@ impl Renderer {
                 &self.sampler,
                 &[&self.glasses, &self.gshapes],
             );
+        }
+        let mut skip = 0;
+        let mut bake = false;
+        if !nothing && !self.full_redraw {
+            let key = wallpaper_key(&plan, self.damage.globals, w, h);
+            let t = self.targets.as_mut().unwrap();
+            if let Some((id, count)) = key {
+                if t.wallpaper.as_ref().is_some_and(|bg| bg.key == id) {
+                    skip = count;
+                } else if t.candidate == Some(id) && pixels >= screen.area() / 4. {
+                    // Delay allocation through transitions and tiny updates.
+                    bake = true;
+                    skip = count;
+                }
+            } else {
+                t.wallpaper = None;
+            }
+            t.candidate = key.map(|k| k.0);
+            if bake {
+                let id = t.candidate.unwrap();
+                if t.wallpaper.is_none() {
+                    let tex = dev.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("wallpaper"),
+                        size: t.scene.size(),
+                        mip_level_count: 1, sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: SCENE_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    });
+                    let view = tex.create_view(&Default::default());
+                    let group = self.blur_group(&view);
+                    self.targets.as_mut().unwrap().wallpaper =
+                        Some(Wallpaper { key: id, view, group, images: Vec::new() });
+                }
+                let bg = self.targets.as_mut().unwrap().wallpaper.as_mut().unwrap();
+                bg.key = id;
+                bg.images.clear();
+                for item in &plan.passes[0].items {
+                    let Item::Shapes { image, start, .. } = *item else { break };
+                    if start >= skip { break; }
+                    bg.images.push(image);
+                }
+            }
         }
         let t = self.targets.as_ref().unwrap();
         let size = [w as f32, h as f32];
@@ -1885,6 +2204,35 @@ impl Renderer {
 
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let time_this = self.timing.as_ref().filter(|t| t.state.load(Ordering::Acquire) == 0);
+        if bake {
+            let c = data.clear;
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wallpaper"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.wallpaper.as_ref().unwrap().view,
+                    depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: 1. }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: time_this.map(|tm| wgpu::RenderPassTimestampWrites {
+                    query_set: &tm.set, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: None,
+                }),
+                ..Default::default()
+            });
+            rp.set_pipeline(&self.shape_pipe);
+            rp.set_bind_group(0, &self.shape_group, &[]);
+            rp.set_bind_group(1, &self.atlas_group, &[]);
+            for item in &passes[0].items {
+                let Item::Shapes { start, end, image, .. } = *item else { break };
+                if start >= skip { break; }
+                if let Some((_, g)) = self.images.get(&image.0).or_else(|| self.images.get(&0)) {
+                    rp.set_bind_group(2, g, &[]);
+                    rp.draw(0..4, start..end.min(skip));
+                }
+            }
+        }
         let mut fs = FrameStats {
             passes: passes.len() as u32,
             shapes: if nothing { 0 } else { plan.shapes.len() as u32 },
@@ -1892,16 +2240,8 @@ impl Renderer {
             gpu_ms: self.frame_stats.gpu_ms,
             gpu_ms_last: self.frame_stats.gpu_ms_last,
             captured_px: 0,
-            redrawn_px: if nothing { 0 } else { area.area() as u64 },
+            redrawn_px: pixels as u64,
             quality: Quality::from_step(self.quality_step()),
-        };
-        // Everything is drawn inside the changed area only.
-        let scissor = {
-            let x0 = (area.x0.max(0.0) as u32).min(t.tex.0);
-            let y0 = (area.y0.max(0.0) as u32).min(t.tex.1);
-            let x1 = (area.x1.max(0.0).ceil() as u32).min(t.tex.0);
-            let y1 = (area.y1.max(0.0).ceil() as u32).min(t.tex.1);
-            (x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1))
         };
 
         for (pi, p) in passes.iter().enumerate() {
@@ -1917,7 +2257,15 @@ impl Renderer {
                     let y1 = (c.y1.max(0.0).ceil() as u32).next_multiple_of(PAD).min(t.tex.1);
                     if x1 > x0 && y1 > y0 && cap.first > 0 {
                         // Filtered from the scene in the first blur step.
-                        fs.captured_px += ((x1 - x0) as u64 * (y1 - y0) as u64) >> (2 * cap.first);
+                        let rect = [x0, y0, x1, y1];
+                        let [x0, y0, x1, y1] = if !self.full_redraw && cap.first == 1 {
+                            trim_filtered(rect, copied)
+                        } else {
+                            rect
+                        };
+                        if x0 == x1 || y0 == y1 { continue; }
+                        let from = if pi == 1 { x0.max(resume) } else { x0 };
+                        fs.captured_px += (x1.saturating_sub(from) as u64 * (y1 - y0) as u64) >> (2 * cap.first);
                         copied.push((x0, y0, x1, y1, cap.first));
                     } else if x1 > x0 && y1 > y0 {
                         fs.captured_px += (x1 - x0) as u64 * (y1 - y0) as u64;
@@ -1941,7 +2289,7 @@ impl Renderer {
                         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("blur"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &lv.mip_views[lod as usize],
+                                view: &lv.mip_views[(lod - lv.first) as usize],
                                 depth_slice: None,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
@@ -1957,10 +2305,14 @@ impl Renderer {
                             // A capture without the full size copy reads the
                             // scene for its first level.
                             let scene = lod == 1 && first == 1;
+                            let x0 = if first == 1 && pi == 1 {
+                                x0.max(resume.saturating_sub((lod - 1) * PAD))
+                            } else { x0 };
+                            if x0 >= x1 { continue; }
                             if from_scene != Some(scene) {
                                 from_scene = Some(scene);
                                 let src =
-                                    if scene { &t.present_group } else { &lv.mip_groups[lod as usize - 1] };
+                                    if scene { &t.present_group } else { &lv.mip_groups[(lod - lv.first - 1) as usize] };
                                 rp.set_bind_group(0, src, &[]);
                             }
                             rp.set_scissor_rect(
@@ -2029,7 +2381,7 @@ impl Renderer {
                     ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 timestamp_writes: match (time_this, pi) {
-                    (Some(tm), 0) => Some(wgpu::RenderPassTimestampWrites {
+                    (Some(tm), 0) if !bake => Some(wgpu::RenderPassTimestampWrites {
                         query_set: &tm.set,
                         beginning_of_pass_write_index: Some(0),
                         end_of_pass_write_index: None,
@@ -2038,58 +2390,84 @@ impl Renderer {
                 },
                 ..Default::default()
             });
-            rp.set_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
-            let mut mode = 0;
-            if let (0, Some(c)) = (pi, clear)
-                && let Some((_, g)) = self.images.get(&0)
-            {
-                mode = 1;
-                rp.set_pipeline(&self.shape_pipe);
-                rp.set_bind_group(0, &self.shape_group, &[]);
-                rp.set_bind_group(1, &self.atlas_group, &[]);
-                rp.set_bind_group(2, g, &[]);
-                rp.draw(0..4, c..c + 1);
-            }
-            for item in &p.items {
-                match *item {
-                    Item::Shapes { start, end, image } => {
-                        if mode != 1 {
-                            mode = 1;
-                            rp.set_pipeline(&self.shape_pipe);
-                            rp.set_bind_group(0, &self.shape_group, &[]);
-                            rp.set_bind_group(1, &self.atlas_group, &[]);
-                        }
-                        let img = self.images.get(&image.0).or_else(|| self.images.get(&0));
-                        if let Some((_, g)) = img {
-                            rp.set_bind_group(2, g, &[]);
-                            rp.draw(0..4, start..end);
-                        }
-                    }
-                    Item::Glass(index) => {
-                        let g = &data.glasses[index as usize];
-                        let vis = Px::new(g.bounds).intersect(&Px::new(g.clip)).intersect(&area);
-                        let Some(lv) = level else { continue };
-                        if vis.empty() {
-                            continue;
-                        }
-                        let half = half_shapes[index as usize];
-                        if half != u32::MAX {
+            for region in regions {
+                if region.empty() { continue; }
+                rp.set_scissor_rect(
+                    region.x0 as u32, region.y0 as u32,
+                    (region.x1 - region.x0) as u32, (region.y1 - region.y0) as u32,
+                );
+                let mut mode = 0;
+                if pi == 0 && skip > 0 {
+                    rp.set_pipeline(&self.restore_pipe);
+                    rp.set_bind_group(0, &t.wallpaper.as_ref().unwrap().group, &[]);
+                    rp.draw(0..3, 0..1);
+                } else if let (0, Some(c)) = (pi, clear)
+                    && let Some((_, g)) = self.images.get(&0)
+                {
+                    mode = 1;
+                    rp.set_pipeline(&self.shape_pipe);
+                    rp.set_bind_group(0, &self.shape_group, &[]);
+                    rp.set_bind_group(1, &self.atlas_group, &[]);
+                    rp.set_bind_group(2, g, &[]);
+                    rp.draw(0..4, c..c + 1);
+                }
+                for item in &p.items {
+                    match *item {
+                        Item::Shapes { start, end, image, bounds } => {
+                            let start = start.max(skip);
+                            if start >= end { continue; }
+                            if !bounds.intersects(&region) { continue; }
                             if mode != 1 {
+                                mode = 1;
                                 rp.set_pipeline(&self.shape_pipe);
                                 rp.set_bind_group(0, &self.shape_group, &[]);
                                 rp.set_bind_group(1, &self.atlas_group, &[]);
                             }
-                            rp.set_bind_group(2, &t.half.as_ref().expect("made for this frame").1, &[]);
-                            rp.draw(0..4, half..half + 1);
-                            mode = 1;
+                            let img = self.images.get(&image.0).or_else(|| self.images.get(&0));
+                            if let Some((_, g)) = img {
+                                rp.set_bind_group(2, g, &[]);
+                                rp.draw(0..4, start..end);
+                            }
                         }
-                        if mode != 2 {
-                            mode = 2;
-                            rp.set_pipeline(&self.glass_pipe);
-                            rp.set_bind_group(0, &self.glass_group, &[]);
-                            rp.set_bind_group(1, &lv.glass_group, &[]);
+                        Item::Glass(index) => {
+                            let g = &data.glasses[index as usize];
+                            let vis = Px::new(g.bounds).intersect(&Px::new(g.clip)).intersect(&region);
+                            let Some(lv) = level else { continue };
+                            if vis.empty() {
+                                continue;
+                            }
+                            let half = half_shapes[index as usize];
+                            if half != u32::MAX {
+                                if mode != 1 {
+                                    rp.set_pipeline(&self.shape_pipe);
+                                    rp.set_bind_group(0, &self.shape_group, &[]);
+                                    rp.set_bind_group(1, &self.atlas_group, &[]);
+                                }
+                                rp.set_bind_group(2, &t.half.as_ref().expect("made for this frame").1, &[]);
+                                rp.draw(0..4, half..half + 1);
+                                mode = 1;
+                            }
+                            // At the rim the minimum blur is 45% of the radius.
+                            // A single, shadowless panel never uses the field
+                            // union, shadow, supersampling or footprint paths.
+                            let panel = &glasses[index as usize];
+                            let fast = !self.full_redraw && panel.shape_count == 1
+                                && panel.shadow <= 0.001 && panel.blur >= 14.;
+                            let next = if fast { 3 } else { 2 };
+                            if mode != next {
+                                mode = next;
+                                rp.set_pipeline(if !fast {
+                                    &self.glass_pipe
+                                } else if self.quality_step() < 2 {
+                                    &self.fine_pipe
+                                } else {
+                                    &self.frosted_pipe
+                                });
+                                rp.set_bind_group(0, &self.glass_group, &[]);
+                                rp.set_bind_group(1, &lv.glass_group, &[]);
+                            }
+                            rp.draw(0..10, index..index + 1);
                         }
-                        rp.draw(0..10, index..index + 1);
                     }
                 }
             }
@@ -2099,7 +2477,7 @@ impl Renderer {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: &target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -2149,7 +2527,7 @@ impl Renderer {
             arm(&r.buffer, &r.state);
         }
         if timed && let Some(tm) = &mut self.timing {
-            tm.large = area.area() >= screen.area() * 0.25;
+            tm.large = pixels >= screen.area() * 0.25;
             arm(&tm.read, &tm.state);
         }
         self.frame_stats = fs;
@@ -2158,6 +2536,7 @@ impl Renderer {
         self.plan = plan;
         self.scratch = sc;
         self.damage.dirty = dirty;
+        true
     }
 }
 
@@ -2181,6 +2560,7 @@ fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     fn glass_at(data: &mut DrawData, x: f32, probe: bool) {
         let mut g: GlassInst = Zeroable::zeroed();
@@ -2328,6 +2708,17 @@ mod tests {
     }
 
     #[test]
+    fn perpendicular_blurred_strips_skip_the_empty_corner() {
+        let sidebar = Px { x0: 0., y0: 0., x1: 240., y1: 900. };
+        let player = Px { x0: 120., y0: 680., x1: 1440., y1: 900. };
+        for first in [0, 1] {
+            let mut caps = vec![Capture { rect: sidebar, first }];
+            add_capture(&mut caps, Capture { rect: player, first: 1 });
+            assert_eq!(caps.len(), if first == 0 { 1 } else { 2 });
+        }
+    }
+
+    #[test]
     fn far_apart_glass_gets_separate_captures() {
         let mut d = DrawData { ppp: 1.0, ..Default::default() };
         glass_at(&mut d, 50.0, true);
@@ -2344,6 +2735,231 @@ mod tests {
     struct Seen {
         area: Px,
         dirty: Vec<bool>,
+    }
+
+    #[test]
+    fn moving_light_only_invalidates_glass_and_its_dependents() {
+        let mut d = DrawData { ppp: 1.0, ..Default::default() };
+        glass_at(&mut d, 70., false);
+        glass_at(&mut d, 76., false);
+        glass_at(&mut d, 960., false);
+        let screen = Px::new([0., 0., 1024., 640.]);
+        let plan = Renderer::plan(&d, screen, &mut Grid::default());
+        let mut damage = Damage::default();
+        damage.find(&d, &plan, screen).unwrap();
+        d.light = [0.2, -0.98];
+        let found = damage.find(&d, &plan, screen).unwrap();
+        assert_eq!(damage.dirty, [false, false, true]);
+        assert!(found.area.y1 < screen.y1);
+        let [a, b] = damage.bands.split(found.area);
+        assert!(a.x1 < b.x0 && !b.empty());
+        assert!(damage.find(&d, &plan, screen).is_none());
+    }
+
+    #[test]
+    fn separate_regions_cover_glass_and_motion_without_double_blending() {
+        let mut bands = Bands::default();
+        let screen = Px::new([0., 0., 1280., 800.]);
+        for (a, b) in [
+            ([8., 4., 140., 130.], [950., 650., 1200., 740.]),
+            ([0., 0., 240., 770.], [190., 640., 1280., 800.]),
+            ([0., 0., 1280., 32.], [0., 736., 1280., 800.]),
+        ] {
+            bands.reset(40, 25);
+            bands.include(Px::new(a));
+            bands.include(Px::new(b));
+            let bounds = Px::new(a).union(&Px::new(b)).align(PAD as f32).intersect(&screen);
+            let [left, right] = bands.split(bounds);
+            assert!(!right.empty() && !left.intersects(&right));
+            for r in [Px::new(a), Px::new(b)] {
+                assert_eq!(r.area(), r.intersect(&left).area() + r.intersect(&right).area());
+            }
+        }
+        bands.reset(40, 25);
+        bands.include(screen);
+        assert!(bands.split(screen)[1].empty());
+    }
+
+    #[test]
+    fn filtered_strips_preserve_the_union_and_source() {
+        let earlier = [(0, 0, 544, 928, 1), (544, 0, 1024, 224, 1)];
+        assert_eq!(trim_filtered([160, 576, 1440, 928], &earlier), [544, 576, 1440, 928]);
+        let search = [416, 0, 1024, 224];
+        assert_eq!(trim_filtered(search, &earlier[..1]), [544, 0, 1024, 224]);
+        assert_eq!(trim_filtered(search, &[(0, 0, 544, 928, 0)]), search);
+        let covered = trim_filtered(search, &earlier);
+        assert_eq!(covered[0], covered[2]);
+        let middle = [32, 32, 128, 128];
+        for (other, want) in [
+            ((64, 0, 160, 160, 1), [32, 32, 64, 128]),
+            ((0, 0, 128, 64, 1), [32, 64, 128, 128]),
+            ((0, 64, 128, 160, 1), [32, 32, 128, 64]),
+            ((0, 0, 64, 64, 1), middle),
+            ((64, 0, 96, 160, 1), middle),
+        ] {
+            assert_eq!(trim_filtered(middle, &[other]), want);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn filtered_panels_match_full_redraw() {
+        use crate::{Context, Glass, Color, rect, headless::Headless, app::{App, FrameInfo}};
+        struct Panels(Option<ImageId>, f32);
+        impl App for Panels {
+            fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+                let id = *self.0.get_or_insert_with(|| {
+                    let mut seed = 41_u32;
+                    let pixels = (0..383 * 241 * 4).map(|i| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        if i % 4 == 3 { 255 } else { (seed >> 24) as u8 }
+                    }).collect();
+                    ctx.add_image(383, 241, pixels)
+                });
+                let screen = ctx.screen;
+                let mut m = ctx.theme.regular;
+                m.blur = self.1;
+                m.shadow = 0.;
+                let mut p = ctx.background();
+                p.image(screen, 0., id, rect(self.1 / 200., 0., 0.75, 1.), Color::white(1.));
+                p.glass(&Glass::new(rect(10., 8., 310., 870.), 24., m));
+                p.glass(&Glass::new(rect(480., 40., 380., 64.), 22., m));
+                p.glass(&Glass::new(rect(370., 754., 970., 96.), 24., m));
+            }
+        }
+        for (w, h) in [(1440, 928), (1381, 883)] {
+            let mut host = Headless::new(w, h, 1.).unwrap();
+            let mut scene = Panels(None, 21.);
+            for radius in [21., 28., 14.5, 6., 0.] {
+                scene.1 = radius;
+                host.set_full_redraw(false);
+                host.step(&mut scene, 0.016, &[]);
+                let filtered = host.pixels();
+                let captured = host.info.gpu.captured_px;
+                host.set_full_redraw(true);
+                host.step(&mut scene, 0.016, &[]);
+                if radius == 21. { assert!(captured < host.info.gpu.captured_px); }
+                let full = host.pixels();
+                let diff = filtered.iter().zip(full.iter()).filter(|(a, b)| a != b).count();
+                assert_eq!(diff, 0, "{w}x{h} blur {radius}");
+            }
+        }
+    }
+
+    #[test]
+    fn masks_are_redundant_only_inside_every_flat_interior() {
+        let mut d = DrawData::default();
+        let mut mask = MaskInst::zeroed();
+        mask.rect = [0., 0., 200., 120.];
+        mask.radius = [12., 8.];
+        mask.feather = [24., 0., 0., 16.];
+        d.masks.push(mask);
+        mask.parent = 1;
+        mask.rect = [-50., -50., 300., 200.];
+        d.masks.push(mask);
+        let inner = Px::new([25., 9., 187., 103.]);
+        assert!(inside_masks(&d, 0, inner));
+        assert!(inside_masks(&d, 2, inner));
+        for bounds in [
+            Px { x0: 24.9, ..inner }, Px { x1: 187.1, ..inner },
+            Px { y0: 8.9, ..inner }, Px { y1: 103.1, ..inner },
+        ] {
+            assert!(!inside_masks(&d, 2, bounds));
+        }
+        d.masks[0].invert = 1.;
+        assert!(!inside_masks(&d, 2, inner));
+        assert!(!inside_masks(&d, 3, inner));
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn region_pixels_match_full_redraw() {
+        use crate::{Context, Glass, Color, rect, vec2, headless::Headless, app::{App, FrameInfo}};
+        struct Scene(f32);
+        impl App for Scene {
+            fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+                let screen = ctx.screen;
+                let material = ctx.theme.regular;
+                let mut p = ctx.background();
+                p.gradient(screen, 0., Color::hex(0x592558), Color::hex(0x128357), vec2(0., 1.));
+                p.fill(rect(50., 52. + self.0, 68., 55.), 10., Color::white(0.65));
+                p.fill(rect(890., 410. - self.0, 95., 90.), 20., Color::black(0.7));
+                p.glass(&Glass::new(rect(20., 35., 192., 90.), 18., material));
+                p.glass(&Glass::new(rect(795., 364., 216., 125.), 24., material));
+                p.fill(rect(6., 89., 1000., 15.), 4., Color::white(0.35));
+            }
+        }
+        let mut host = Headless::new(1024, 544, 1.).unwrap();
+        let mut scene = Scene(0.);
+        host.step(&mut scene, 0.016, &[]);
+        host.check_surface_reuse();
+        for y in [12.5, 65., 9., 0.] {
+            scene.0 = y;
+            host.set_full_redraw(false);
+            host.step(&mut scene, 0.016, &[]);
+            assert!(host.info.gpu.redrawn_px > 0 && host.info.gpu.redrawn_px < 1024 * 544);
+            let partial = host.pixels();
+            host.set_full_redraw(true);
+            host.step(&mut scene, 0.016, &[]);
+            let full = host.pixels();
+            assert_eq!(partial.iter().zip(&full).filter(|(a, b)| a != b).count(), 0);
+        }
+        // Exercise the fixed sidebar path with moving content close enough
+        // to affect its right edge, including a second glass pass on top.
+        struct Scroll(f32, Option<ImageId>);
+        impl App for Scroll {
+            fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+                ctx.quality = Quality::Reduced;
+                let cover = *self.1.get_or_insert_with(|| {
+                    ctx.add_image(64, 64, (0..64 * 64 * 4).map(|i| (i * 37) as u8).collect())
+                });
+                let screen = ctx.screen;
+                let mut material = ctx.theme.regular;
+                material.blur = 20.;
+                material.magnify = 1.;
+                let label = ctx.text.layout("Scrolling list — Álbum 0123456789", &crate::text::TextStyle::new(14.));
+                let mut p = ctx.background();
+                p.gradient(screen, 0., Color::hex(0x362767), Color::hex(0x90ad78), vec2(0., 1.));
+                p.fill(screen, 0., Color::black(if self.0 == 65. { 0.45 } else { 0.25 }));
+                let mask = p.add_mask(rect(410., 15., 450., 494.), 8., false, Default::default());
+                p.with_mask(mask, |p| {
+                    let fade = crate::paint::Feather { top: 28., bottom: 28., ..Default::default() };
+                    let nested = p.add_mask(rect(430., 16., 420., 480.), 14., false, fade);
+                    p.with_mask(nested, |p| {
+                        for y in [20., 200., 450.] {
+                            p.image(rect(610.25, y + self.0, 52., 52.), 9., cover,
+                                rect(0., 0., 1., 1.), Color::white(1.));
+                        }
+                    });
+                });
+                for j in 0..6 {
+                    let y = self.0 + j as f32 * 105. - 80.;
+                    p.fill(rect(397., y, 560., 78.), 16., Color::white(0.65));
+                    for dy in [8., 33.] {
+                        p.with_mask(mask, |p| p.text(vec2(420., y + dy), &label, Color::black(0.8)));
+                    }
+                }
+                p.glass(&Glass::new(rect(10., 8., 382., 520.), 24., material));
+                p.glass(&Glass::new(rect(610., 410., 310., 72.), 24., material));
+                p.glass(&Glass::new(rect(760., 425., 42., 30.), 14., material));
+                p.fill(rect(20., 60., 226., 20.), 8., Color::black(0.44));
+            }
+        }
+        let mut scroll = Scroll(0., None);
+        host.step(&mut scroll, 0.016, &[]);
+        for y in [10., 48.5, 40., 65., 10., 0.] {
+            let changed = y == 65. || scroll.0 == 65.;
+            scroll.0 = y;
+            host.set_full_redraw(false);
+            host.step(&mut scroll, 0.016, &[]);
+            let captured = host.info.gpu.captured_px;
+            let partial = host.pixels();
+            host.set_full_redraw(true);
+            host.step(&mut scroll, 0.016, &[]);
+            if !changed { assert!(captured < host.info.gpu.captured_px); }
+            let full = host.pixels();
+            assert_eq!(partial.iter().zip(&full).filter(|(a, b)| a != b).count(), 0);
+        }
     }
 
     #[test]
@@ -2397,6 +3013,19 @@ mod tests {
         find(&frame(0.0));
         let changed = find(&frame(1.0)).unwrap();
         assert_eq!(changed.dirty, [false]);
+    }
+
+    #[test]
+    fn shadowless_pass_does_not_capture_unused_shadow_samples() {
+        let mut g: GlassInst = Zeroable::zeroed();
+        g.shadow = 0.4;
+        g.shadow_tint = 1.0;
+        g.blur = 9.0;
+        let full = glass_reach(&g, &SCREEN, false, 1., 0);
+        let reduced = glass_reach(&g, &SCREEN, false, 1., 1);
+        assert!(reduced.0 < full.0 && reduced.1 < full.1);
+        g.shadow = 0.;
+        assert_eq!(reduced, glass_reach(&g, &SCREEN, false, 1., 0));
     }
 
     #[test]

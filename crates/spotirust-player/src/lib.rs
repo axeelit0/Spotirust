@@ -49,23 +49,26 @@ fn license_restricted(err: &SpotifyError) -> bool {
     matches!(err, SpotifyError::Status { status, .. } if *status == 403)
 }
 
-/// Typical tracks are decoded from memory so disk contention cannot stall the
-/// playback worker; long files above the limit stay file-backed.
+/// Only the compatibility fallback for unusual container boundaries reads a
+/// whole file. Normally Symphonia buffers a small window, including on preload.
 const CACHE_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
 
 fn cached_decoder(mut file: std::fs::File) -> Result<StreamDecoder, String> {
     use std::io::{Read, Seek, SeekFrom};
     let len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-    if len <= CACHE_MEMORY_LIMIT {
-        let mut bytes = Vec::with_capacity(len as usize);
-        if file.read_to_end(&mut bytes).is_ok() {
-            return StreamDecoder::audio(Arc::new(bytes));
-        }
-        if file.seek(SeekFrom::Start(0)).is_err() {
-            return Err("audio cache seek failed".into());
-        }
+    if len > CACHE_MEMORY_LIMIT {
+        return StreamDecoder::cached(file);
     }
-    StreamDecoder::cached(file)
+    if let Ok(reader) = file.try_clone() {
+        if let Ok(stream) = StreamDecoder::cached(reader) {
+            return Ok(stream);
+        }
+        // A cloned handle can share the original file position.
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    StreamDecoder::audio(Arc::new(bytes))
 }
 
 fn relinked_uris() -> &'static Mutex<HashMap<String, String>> {
@@ -2663,7 +2666,7 @@ impl Engine {
     /// Re-resolve the selected output and its format on each attempt. Keep the
     /// same song, queue and pending seek while Bluetooth finishes negotiating.
     fn retry_output(&mut self, reason: &str) {
-        const DELAYS_MS: [u64; 4] = [250, 500, 1000, 2000];
+        const DELAYS_MS: [u64; 4] = [250, 750, 2000, 4500];
         self.device_losses.retain(|at| at.elapsed() < Duration::from_secs(15));
         let Some(&delay) = DELAYS_MS.get(self.device_losses.len()) else {
             self.fail(format!("Audio output error: {reason}"));

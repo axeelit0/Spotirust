@@ -644,8 +644,35 @@ pub enum SettingsTab {
     About,
 }
 
+/// Indices belong to one immutable playlist snapshot. A weak reference
+/// detects replacements and Arc::make_mut without retaining the tracks.
+#[derive(Default)]
+pub struct PlaylistViewOrder {
+    page: std::sync::Weak<Page>,
+    setting: PlaylistSortSetting,
+    indices: Option<Arc<[usize]>>,
+}
+
+impl PlaylistViewOrder {
+    pub fn get(&mut self, page: &Arc<Page>, setting: PlaylistSortSetting) -> Option<Arc<[usize]>> {
+        let Page::List(list) = page.as_ref() else { return None };
+        if setting.key == PlaylistSort::Custom || list.tracks.len() < 2 {
+            *self = Self::default();
+            return None;
+        }
+        if self.setting != setting || self.page.as_ptr() != Arc::as_ptr(page) {
+            self.page = Arc::downgrade(page);
+            self.setting = setting;
+            self.indices = Some(playlist_sort_order(&list.tracks, setting).into());
+        }
+        self.indices.clone()
+    }
+}
+
 #[derive(Default)]
 pub struct View {
+    pub playlist_order: PlaylistViewOrder,
+    pub prev_order: PlaylistViewOrder,
     pub lyrics_request: Option<(Route, tokio::task::AbortHandle)>,
     pub spicy_key: String,
     pub spicy_saved: Option<bool>,
@@ -728,7 +755,9 @@ pub struct View {
     pub menu_exit: Option<menus::MenuExit>,
     pub submenu: Option<menus::Submenu>,
     pub submenu_pos: Vec2,
+    pub submenu_anchor: Rect,
     pub submenu_time: f64,
+    pub submenu_exit: Option<f64>,
     pub right_targets: Vec<(Rect, menus::Menu)>,
     /// How many of them belong to the page, and so lie under the player.
     pub page_targets: usize,
@@ -1095,6 +1124,37 @@ pub fn recent_item_from_track(t: &Track) -> RecentItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn playlist_view_reuses_only_the_same_snapshot_and_sort() {
+        let tracks = ["Bravo", "alfa", "Alfa"].map(|title| Track {
+            title: title.into(),
+            ..Default::default()
+        });
+        let mut page = Arc::new(Page::List(PlaylistPage { tracks: tracks.into(), ..Default::default() }));
+        let mut cache = PlaylistViewOrder::default();
+        let title = PlaylistSortSetting::new(PlaylistSort::Title);
+        assert!(cache.get(&page, PlaylistSortSetting::default()).is_none());
+        let first = cache.get(&page, title).unwrap();
+        assert_eq!(&*first, &[1, 2, 0]);
+        assert!(Arc::ptr_eq(&first, &cache.get(&page, title).unwrap()));
+        assert_eq!(Arc::strong_count(&page), 1);
+        let desc = PlaylistSortSetting { desc: true, ..title };
+        assert_eq!(&*cache.get(&page, desc).unwrap(), &[0, 1, 2]);
+        let Page::List(list) = Arc::make_mut(&mut page) else { unreachable!() };
+        list.tracks[0].title = "A".into();
+        assert_eq!(&*cache.get(&page, desc).unwrap(), &[1, 2, 0]);
+        for key in PLAYLIST_SORTS {
+            let setting = PlaylistSortSetting::new(key);
+            let Page::List(list) = page.as_ref() else { unreachable!() };
+            let expected = playlist_sort_order(&list.tracks, setting);
+            let order = cache.get(&page, setting);
+            let actual: Vec<_> = order.map_or_else(|| (0..list.tracks.len()).collect(), |o| o.to_vec());
+            assert_eq!(actual, expected);
+        }
+        drop(page);
+        assert!(cache.page.upgrade().is_none());
+    }
+
     #[test]
     fn a_place_stays_at_its_item_through_widths() {
         let list = Some((ListKind::Cards, 57.));

@@ -42,7 +42,7 @@ Use the **6-band or 12-band equalizer** to adjust the bass, mids and treble. Sta
 
 ![Equalizer controls in Playback settings](https://raw.githubusercontent.com/axeelit0/Spotirust/main/.github/images/equalizer.png)
 
-**AutoMix is in beta.** Preview the transition into the next song before the current one ends. AutoMix uses timing and rhythm information to choose how to blend the tracks. Optional local analysis with Librosa and vocal separation with Spleeter can help with difficult transitions. Results vary by track. For a predictable overlap, turn off AutoMix and set a fixed crossfade.
+**AutoMix** looks for a steady beat shared by both tracks. It can temporarily adjust tempo while preserving pitch. When the rhythms cannot lock, it overlaps the melodies and times a short echo to the incoming beat. With no reliable pulse it uses a smooth fade. Preview the transition in **Settings → Playback**. Optional local analysis with Librosa and vocal separation with Spleeter can help with difficult transitions. For a fixed crossfade, turn off AutoMix.
 
 ## Languages and lyrics
 

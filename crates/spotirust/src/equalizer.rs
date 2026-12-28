@@ -350,7 +350,7 @@ impl Desk {
         let mut mode = self.extra.eq_pro as usize;
         let a = if tiny { sub(head, w - 154., 37., 154., 36.) } else { sub(head, w - 220., 1., 154., 36.) };
         let mode_labels = [tr("Basic"), tr("Pro")];
-        if ui.in_rect("eq-mode", a, |ui| ui.add(Segmented::new(&mut mode, &mode_labels).width(154.))).changed() {
+        if choice_bar(ui, "eq-mode", a, &mut mode, &mode_labels).changed() {
             self.extra.eq_pro = mode == 1;
             self.extra.eq_name = None;
         }

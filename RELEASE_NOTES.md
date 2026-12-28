@@ -1,3 +1,193 @@
+# Spotirust 0.3.0
+
+## What’s new
+
+- AutoMix now favors beat sync, keeps pitch steady and blends melodies longer when tempos differ.
+- Home and Your Library show saved previews while they refresh. Cached tracks use less memory during playback.
+- Glass effects and cover art take less work to draw. Menus open from their buttons and respect your transparency settings.
+- Sorted playlists keep their order as you scroll. Windows playback recovers more reliably after output changes and Bluetooth interruptions.
+
+# Spotirust 0.2.34
+
+<!-- internal -->
+
+## What’s new
+
+- AutoMix echo transitions bring in the next melody earlier, keep the previous track audible longer and repeat the echo on the incoming beat.
+
+# Spotirust 0.2.33
+
+<!-- internal -->
+
+## What’s new
+
+- AutoMix prioritizes beat sync, including shorter phrases and half or double time. Echo is reserved for tracks without a reliable shared rhythm.
+
+# Spotirust 0.2.32
+
+<!-- internal -->
+
+## What’s new
+
+- AutoMix echo transitions overlap melodies for longer and soften competing drum hits. Matching also considers half and double time.
+
+# Spotirust 0.2.31
+
+<!-- internal -->
+
+## What’s new
+
+- AutoMix echo transitions briefly match steady beats, then ease back to the original tempo while preserving pitch. The outgoing drums fade before the next beat.
+
+# Spotirust 0.2.30
+
+<!-- internal -->
+
+## What’s new
+
+- AutoMix uses changes in energy and available key information to choose transitions. It handles free-time intros, stereo pitch, loop joins, peaks and replaced local files more accurately.
+
+# Spotirust 0.2.29
+
+<!-- internal -->
+
+## What’s new
+
+- AutoMix reuses recent beat analyses, limits background work when skipping songs and keeps available bass levels for smoother transitions.
+
+# Spotirust 0.2.28
+
+<!-- internal -->
+
+## What’s new
+
+- AutoMix looks for beats from 60 to 200 BPM, favors steadier transitions and preserves stereo balance during peaks. Live edits keep tempo changes in sync.
+
+# Spotirust 0.2.27
+
+<!-- internal -->
+
+## What’s new
+
+- AutoMix now detects beats in both stereo channels, recognizes accented three-beat bars and avoids extending the beat grid beyond the analyzed audio.
+
+# Spotirust 0.2.26
+
+<!-- internal -->
+
+## What’s new
+
+- Menus and submenus open and close a little faster.
+
+# Spotirust 0.2.25
+
+<!-- internal -->
+
+## What’s new
+
+- Menus now glide back into their buttons when closed. Submenus unfold from the side of the row where they appear.
+
+# Spotirust 0.2.24
+
+<!-- internal -->
+
+## What’s new
+
+- Menus expand from the button you press. The player keeps its frosted background, and changing transparency leaves settings rows and theme previews intact.
+
+# Spotirust 0.2.23
+
+<!-- internal -->
+
+## What’s new
+
+- Selection bubbles now fit their labels. The transparency slider also adjusts the glass behind the sidebar, player, search field and drop-downs.
+
+# Spotirust 0.2.22
+
+<!-- internal -->
+
+## What’s new
+
+- Sorted playlists now keep their order while you scroll. Even long lists respond faster, and editing a playlist or changing the sort order refreshes the view.
+
+# Spotirust 0.2.21
+
+<!-- internal -->
+
+## What’s new
+
+- When glass panels overlap, SpotiRust avoids blurring the same background twice. This saves GPU time when scrolling through playlists.
+
+# Spotirust 0.2.20
+
+<!-- internal -->
+
+## What’s new
+
+- Scrolling through Home and playlists takes less GPU time. SpotiRust now skips redundant clipping calculations without changing how covers, text or fades look.
+
+# Spotirust 0.2.19
+
+<!-- internal -->
+
+## What’s new
+
+- The player uploads a cover’s blurred background only when it is needed, reducing graphics memory use in large playlists.
+
+# Spotirust 0.2.18
+
+<!-- internal -->
+
+## What’s new
+
+- Scrolling through covers on Home takes less GPU time while preserving the same image detail.
+
+# Spotirust 0.2.17
+
+<!-- internal -->
+
+## What’s new
+
+- The sidebar and player now use a lighter rendering path for frosted glass, keeping the same reflections and sharp edges.
+
+# Spotirust 0.2.16
+
+<!-- internal -->
+
+## What’s new
+
+- When the screen is still, SpotiRust skips duplicate frames. Blurred panels can also use smaller graphics buffers without lowering the resolution.
+
+# Spotirust 0.2.15
+
+<!-- internal -->
+
+## What’s new
+
+- Selected tabs and options now let the background show through, with soft highlights as you slide between them.
+- Scrolling avoids redundant glass effects and reuses less memory for large playlists.
+- Moving reflections and scrolling now reuse unchanged parts of the scene and the glass backdrop.
+- Scrolling now reuses a full-resolution layer for the cover background and its tint while they stay unchanged.
+- Closing to the tray works again after reopening from a shortcut. Audio playback can recover when Windows switches outputs or a Bluetooth device stops responding.
+
+# Spotirust 0.2.14
+
+<!-- internal -->
+
+## What’s new
+
+- Home and Your Library now show recently saved content while Spotify refreshes. Smaller cover images use less memory as you browse.
+- Playing cached tracks usually takes less RAM because SpotiRust reads them a few blocks at a time.
+
+# Spotirust 0.2.13
+
+<!-- internal -->
+
+## What’s new
+
+- The window opens while Windows prepares graphics. SpotiRust also redraws less often when idle and keeps fewer unused covers in memory.
+
 # Spotirust 0.2.12
 
 ## What’s new

@@ -40,12 +40,16 @@ impl Stretch {
         let score = |start: usize| {
             let mut err = 0.;
             let mut energy = 1e-8;
+            // One common splice for the entire frame. A silent left channel
+            // must not force a blind cut on an active right channel.
             let step = (self.overlap / 64).max(1);
             for i in (0..self.overlap).step_by(step) {
-                let x = self.tail[i * self.channels];
-                let y = self.input[(start + i) * self.channels];
-                err += (x - y) * (x - y);
-                energy += x * x + y * y;
+                for c in 0..self.channels {
+                    let x = self.tail[i * self.channels + c];
+                    let y = self.input[(start + i) * self.channels + c];
+                    err += (x - y) * (x - y);
+                    energy += x * x + y * y;
+                }
             }
             err / energy + 0.02 * start.abs_diff(target) as f32 / self.search as f32
         };
@@ -106,7 +110,14 @@ impl Stretch {
             let source = (position * self.rate_ratio).round() as usize;
             let target = source.saturating_sub(self.discarded);
             let frames = self.input.len() / channels;
-            let enough = target + self.search + self.hop + self.overlap <= frames;
+            // At larger tempo changes, halve the distance between splice decisions.
+            // Keep normal AutoMix at its original cost and keep the overlap intact.
+            let ahead = played + (self.hop as f64 / self.rate_ratio).round() as u64;
+            let advance = (clock(ahead).0 - position) * self.rate_ratio;
+            let hop = if (advance - self.hop as f64).abs() > 0.105 * self.hop as f64 {
+                (self.hop / 2).max(self.overlap)
+            } else { self.hop };
+            let enough = target + self.search + hop + self.overlap <= frames;
             if !enough && !eof {
                 return false;
             }
@@ -116,7 +127,7 @@ impl Stretch {
                 target.min(frames)
             };
             let last = !enough || finished;
-            let count = if last { frames - start } else { self.hop };
+            let count = if last { frames - start } else { hop };
             let offset = out.len();
             out.extend_from_slice(&self.input[start * channels..(start + count) * channels]);
             for (i, (x, y)) in out[offset..].iter_mut().zip(&self.tail).enumerate() {
@@ -158,6 +169,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn right_only_tone_keeps_pitch() {
+        for rate in [44100u32, 48000] {
+            let tone: Vec<_> = (0..rate * 6).flat_map(|i| {
+                let x = (std::f64::consts::TAU * 440. * i as f64 / rate as f64).sin() as f32;
+                [0., x]
+            }).collect();
+            for speed in [0.8, 0.91, 1.09, 1.25] {
+                let b = Blend { glide_ms: 3000, speed, length_ms: 4000, ..Default::default() };
+                let tempo = Tempo::transition(0, &b, 4 * rate as u64, rate);
+                let mut warp = Stretch::new(rate, rate, 2);
+                let mut out = vec![];
+                assert!(warp.push(&tone, tempo, &mut out, true));
+                let crossings: Vec<_> = (1..3 * rate as usize)
+                    .filter(|&i| out[2*i-1] < 0. && out[2*i+1] >= 0.).collect();
+                let hz = (crossings.len()-1) as f64 * rate as f64 /
+                    (crossings.last().unwrap() - crossings[0]) as f64;
+                let cents = 1200. * (hz/440.).log2();
+                eprintln!("{rate} x{speed} pitch {cents:.3} cents");
+                assert!(cents.abs() <= 5.);
+            }
+        }
+    }
+    #[test]
+    fn sixteen_bars_stay_on_the_output_clock() {
+        for rate in [44100, 48000] {
+            for speed in [0.8, 0.96, 1.04, 1.25] {
+                let b = Blend { glide_ms: 16000, speed, length_ms: 32000, ..Default::default() };
+                let length = rate as u64 * 32;
+                let tempo = Tempo::transition(0, &b, length, rate);
+                let spacing = rate as f64 * 0.5 * speed as f64;
+                let data: Vec<f32> = (0..rate * 42).map(|i| {
+                    let dt = ((i as f64 / spacing).round() * spacing - i as f64) / rate as f64;
+                    (-12000. * dt * dt).exp() as f32
+                }).collect();
+                let mut out = Vec::new();
+                let mut warp = Stretch::new(rate, rate, 1);
+                let mut done = false;
+                for chunk in data.chunks(2048) {
+                    if done { out.extend_from_slice(chunk); }
+                    else { done = warp.push(chunk, tempo, &mut out, false); }
+                }
+                let mut worst = 0.;
+                let mut errors = Vec::new();
+                for i in 1..=64 {
+                    let expected = tempo.frames_until(0, i as f64 * spacing, out.len());
+                    let radius = rate as usize / 40;
+                    let actual = (expected-radius..=expected+radius)
+                        .max_by(|&a, &b| out[a].total_cmp(&out[b])).unwrap();
+                    assert!(out[actual] > 0.35);
+                    let error = (actual as f64 - expected as f64) * 1000. / rate as f64;
+                    worst = f64::max(worst, error.abs());
+                    errors.push(error);
+                }
+                let drift = (errors[63] - errors[0]).abs();
+                eprintln!("{rate} x{speed} worst {worst:.2} ms, drift {drift:.2} ms");
+                assert!(worst <= 15. && drift <= 30.);
+            }
+        }
+    }
     #[test]
     fn changes_tempo_without_transposing_the_stereo_tone() {
         let rate = 24000;

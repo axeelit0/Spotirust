@@ -14,7 +14,7 @@ use cosmic_text::{
 use crate::geometry::{Vec2, vec2};
 use crate::icon::Icon;
 
-pub(crate) const ATLAS_SIZE: u32 = 2048;
+pub(crate) const ATLAS_SIZE: u32 = 1024;
 /// The glyph atlas grows to this size before it is ever cleared.
 pub(crate) const MAX_ATLAS_SIZE: u32 = 4096;
 pub(crate) const SPRITE_ATLAS_SIZE: u32 = 1024;

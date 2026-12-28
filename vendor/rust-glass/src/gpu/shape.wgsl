@@ -68,6 +68,7 @@ struct VOut {
     @location(0) p: vec2f,
     @location(1) t: vec2f,
     @location(2) @interpolate(flat) i: u32,
+    @location(3) @interpolate(flat) filter_params: vec3f,
 };
 
 @vertex
@@ -89,10 +90,22 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         hi += e;
     }
     var o: VOut;
-    o.p = mix(lo, hi, c);
-    o.t = mix(s.uv.xy, s.uv.zw, c);
+    // Clip geometry before rasterization. Keep a one-pixel guard so fractional
+    // clip edges still use exactly the same per-pixel coverage and UVs.
+    let original = mix(lo, hi, c);
+    o.p = clamp(original, s.clip.xy - 1.0, s.clip.zw + 1.0);
+    let uv_corner = c + (o.p - original) / max(hi - lo, vec2f(1e-6));
+    o.t = mix(s.uv.xy, s.uv.zw, uv_corner);
     o.pos = to_ndc(o.p);
     o.i = ii;
+    // The footprint is constant over the entire image, even under clipping.
+    if (s.kind == IMAGE) {
+        let extent = max(s.rect.zw - s.rect.xy, vec2f(1.0));
+        let delta = s.uv.zw - s.uv.xy;
+        let ratio = abs(delta) * vec2f(textureDimensions(image)) / extent;
+        let lod = max(log2(max(max(ratio.x, ratio.y), 0.001)), 0.0);
+        o.filter_params = vec3f(delta / extent * 0.2 * min(lod, 1.0), lod);
+    }
     return o;
 }
 
@@ -104,6 +117,22 @@ fn fs(in: VOut) -> @location(0) vec4f {
     var color = s.color;
     let center = (s.rect.xy + s.rect.zw) * 0.5;
     let half = (s.rect.zw - s.rect.xy) * 0.5;
+
+    // The full-window wallpaper and its veil are rectangular and unmasked.
+    // Only the interior may bypass edge coverage and texture minification.
+    if ((s.kind == RRECT || s.kind == IMAGE) && s.mask == 0u &&
+        s.soft == 0.0 && s.stroke == 0.0 && all(s.radius == vec2f(0.0)) &&
+        all(abs(p - center) <= half - 1.0)) {
+        if (s.kind == RRECT) {
+            let t = clamp(dot((p - s.rect.xy) / (half * 2.0), s.uv.xy), 0.0, 1.0);
+            let c = mix(s.color, s.color2, t);
+            return vec4f(c.rgb, 1.0) * (c.a * clip_coverage(s.clip, p));
+        }
+        if (in.filter_params.z == 0.0) {
+            let c = textureSampleLevel(image, samp, in.t, 0.0) * s.color;
+            return vec4f(c.rgb, 1.0) * (c.a * clip_coverage(s.clip, p));
+        }
+    }
 
     if (s.kind == WAVES) {
         let rgb = waves(in.t, s.color.r, s.color2, p);
@@ -191,18 +220,18 @@ fn fs(in: VOut) -> @location(0) vec4f {
             cov = edge_aa(d);
         }
         if (s.kind == IMAGE) {
-            let texels = abs(s.uv.zw - s.uv.xy) * vec2f(textureDimensions(image));
-            let ratio = texels / max(half * 2.0, vec2f(1.0));
-            let lod = max(log2(max(max(ratio.x, ratio.y), 0.001)), 0.0);
-            var t = textureSampleLevel(image, samp, in.t, 0.0);
+            let lod = in.filter_params.z;
+            var t: vec4f;
             if (lod > 0.0) {
                 // The mipmap closest in size is a blurred one. Four samples of a finer one, spread
                 // over the pixel, keep more detail and flicker less while the image moves.
                 let fine = max(lod - 1.25, 0.0);
-                let q = (s.uv.zw - s.uv.xy) / max(half * 2.0, vec2f(1.0)) * 0.2 * min(lod, 1.0);
+                let q = in.filter_params.xy;
                 let r = vec2f(q.x, -q.y);
                 t = (textureSampleLevel(image, samp, in.t + q, fine) + textureSampleLevel(image, samp, in.t - q, fine)
                     + textureSampleLevel(image, samp, in.t + r, fine) + textureSampleLevel(image, samp, in.t - r, fine)) * 0.25;
+            } else {
+                t = textureSampleLevel(image, samp, in.t, 0.0);
             }
             color = vec4f(t.rgb * s.color.rgb, t.a * s.color.a);
         } else {

@@ -721,6 +721,23 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a local cached track at least 12 seconds long in SPOTIRUST_TEST_TRACK"]
+    fn cached_seeks_match_in_memory() {
+        let path = std::env::var_os("SPOTIRUST_TEST_TRACK").unwrap();
+        let mut stream = StreamDecoder::cached(File::open(&path).unwrap()).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let mut memory = StreamDecoder::audio(Arc::new(bytes)).unwrap();
+        assert_eq!((stream.rate, stream.channels), (memory.rate, memory.channels));
+        for seconds in [10, 2, 8, 0] {
+            let frame = stream.rate as u64 * seconds;
+            assert!(stream.seek(frame).unwrap() && memory.seek(frame).unwrap());
+            assert!(!stream.samples().is_empty());
+            assert_eq!(stream.samples().len(), memory.samples().len());
+            assert!(stream.samples().iter().zip(memory.samples()).all(|(a, b)| (a - b).abs() < 1e-5));
+        }
+    }
+
+    #[test]
     #[ignore = "requires synthetic FLAC and Vorbis fixtures in SPOTIRUST_RAM_DIR"]
     fn cached_streams() {
         let dir = std::path::PathBuf::from(std::env::var("SPOTIRUST_RAM_DIR").unwrap());

@@ -834,7 +834,6 @@ impl Context {
     /// Returns a painter for the whole window, behind all widgets.
     pub fn background(&mut self) -> Painter<'_> {
         let l = self.layer(Id::new("background"), Order::Background);
-        self.paint.background_layer = Some(l);
         // The scene texture is padded; cover that too.
         let r = self.screen.expand(64.0);
         self.painter(l, r)

@@ -24,9 +24,9 @@ pub async fn analyze(uri: &str, duration: u64, intro: bool) -> Option<Grid> {
         duration.saturating_sub(40_000)
     };
     let id = uri.to_owned();
-    let (rate, input) = tokio::task::spawn_blocking(move || {
+    let (_slot, rate, input) = tokio::task::spawn_blocking(move || {
         let mut audio = spotirust_player::separation_input(&id)?;
-        Some((audio.sample_rate(), audio.rhythm_pcm(start)?))
+        Some((_slot, audio.sample_rate(), audio.rhythm_pcm(start)?))
     })
     .await
     .ok()??;

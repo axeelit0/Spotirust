@@ -214,7 +214,7 @@ pub struct TransitionStems {
 
 impl TransitionStems {
     pub fn prepare(mut blend: Blend, mut outro: Arc<[f32]>, intro: Option<Arc<[f32]>>) -> Self {
-        if blend.glide_ms != 0 && blend.speed != 1. {
+        if !blend.direct_sync() && blend.echo_handoff_ms == 0 && blend.glide_ms != 0 && blend.speed != 1. {
             blend.glide_ms = (blend.length_ms * 3 / 4) as u32;
             let length = blend.length_ms * 44100 / 1000;
             let tempo = Tempo::transition(0, &blend, length, 44100);
@@ -713,11 +713,35 @@ enum Output {
 struct OutputClock {
     origin: Instant,
     end_us: AtomicU64,
+    #[cfg(windows)]
+    last_callback: AtomicU64,
+    #[cfg(windows)]
+    next_check: AtomicU64,
 }
 
 impl OutputClock {
     fn new() -> Self {
-        Self { origin: Instant::now(), end_us: AtomicU64::new(0) }
+        Self {
+            origin: Instant::now(), end_us: AtomicU64::new(0),
+            #[cfg(windows)]
+            last_callback: AtomicU64::new(0),
+            #[cfg(windows)]
+            next_check: AtomicU64::new(1_500_000),
+        }
+    }
+
+    #[cfg(windows)]
+    fn needs_reopen(&self, now: u64, changed: impl FnOnce() -> bool) -> bool {
+        // WASAPI still calls the stream with silence when the player is paused.
+        // Some Bluetooth drivers stop callbacks without reporting an error.
+        if now.saturating_sub(self.last_callback.load(Ordering::Relaxed)) > 2_500_000 {
+            return true;
+        }
+        if now < self.next_check.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.next_check.store(now + 1_500_000, Ordering::Relaxed);
+        changed()
     }
 
     fn submit(&self, now_us: u64, pending: Duration, frames: usize, rate: u32) {
@@ -755,6 +779,8 @@ enum Stream {
         _stream: cpal::Stream,
         clock: Arc<OutputClock>,
         _device: cpal::Device,
+        #[cfg(windows)]
+        default_id: Option<cpal::DeviceId>,
     },
 }
 
@@ -810,6 +836,7 @@ impl Output {
         rate: u32,
         title: &str,
         lost: Arc<AtomicBool>,
+        follow_default: bool,
         #[allow(unused_mut)]
         mut fill: impl FnMut(&mut [f32]) + Send + 'static,
     ) -> Result<Stream, String> {
@@ -849,6 +876,8 @@ impl Output {
                     device.build_output_stream(
                         config,
                         move |output: &mut [f32], info| {
+                            #[cfg(windows)]
+                            clock.last_callback.store(clock.origin.elapsed().as_micros() as u64, Ordering::Relaxed);
                             let ts = info.timestamp();
                             if let Some(delay) = ts.playback.checked_duration_since(ts.callback) {
                                 clock.submit(clock.origin.elapsed().as_micros() as u64, delay, output.len() / channels, rate);
@@ -881,6 +910,8 @@ impl Output {
                 };
                 stream.play().map_err(|e| format!("play stream: {e}"))?;
                 Ok(Stream::Device {
+                    #[cfg(windows)]
+                    default_id: if follow_default { device.id().ok() } else { None },
                     _stream: stream,
                     clock,
                     _device: device,
@@ -1011,7 +1042,7 @@ impl Player {
         let mut level = curve.gain(initial_volume.clamp(0., 1.5));
         let mut splice = Splice::new(out_channels as usize, out_rate);
         let mut next = 0;
-        let stream = output.play(out_rate, title, lost.clone(), move |output: &mut [f32]| {
+        let stream = output.play(out_rate, title, lost.clone(), id.is_none(), move |output: &mut [f32]| {
             fx.begin_buffer();
             let frames = output.len() / out_channels as usize;
             let out_ch = out_channels as usize;
@@ -1179,7 +1210,7 @@ impl Player {
         let mut cuts = 0;
         let mut edits = 0;
         let lost = Arc::new(AtomicBool::new(false));
-        let stream = output.play(out_rate, title, lost.clone(), move |output: &mut [f32]| {
+        let stream = output.play(out_rate, title, lost.clone(), id.is_none(), move |output: &mut [f32]| {
             fx.begin_buffer();
             let frames = output.len() / out_ch;
             let playing_now = sh.playing.load(Ordering::Relaxed);
@@ -1305,7 +1336,7 @@ impl Player {
             if backing.is_some() && next.backing.is_none() && !ahead.is_some_and(|p| p < next.leave) {
                 return;
             }
-            let glide = if b.glide_ms > 0 && b.speed != 1. {
+            let glide = if !b.direct_sync() && b.echo_handoff_ms == 0 && b.glide_ms > 0 && b.speed != 1. {
                 (if backing.is_some() { b.length_ms * 3 / 4 } else { b.length_ms / 2 }) as u32
             } else { b.glide_ms };
             let intro = backing.as_ref().and_then(|s| s.intro.clone());
@@ -1376,8 +1407,9 @@ impl Player {
         }
         if move_b {
             let Ok(mut n) = next.song.queue.lock() else { return false };
-            let enter = frames(blend.enter_ms) + (at as f64 * blend.speed as f64).round() as u64;
-            n.cue(Tempo::transition(enter, &blend, length - at, rate), live);
+            let tempo = Tempo::transition(frames(blend.enter_ms), &blend, length, rate).resume(at);
+            let enter = tempo.from;
+            n.cue(tempo, live);
             if live {
                 // Publish the new offset together with its new origin, even
                 // when several edits arrive between two callback buffers.
@@ -1539,6 +1571,17 @@ impl Player {
             Stream::Silent { .. } => false,
             #[cfg(target_os = "linux")]
             Stream::Server(stream) => stream.is_lost(),
+            #[cfg(windows)]
+            Stream::Device { clock, default_id, .. } => {
+                self.lost.load(Ordering::Relaxed)
+                    || clock.needs_reopen(clock.origin.elapsed().as_micros() as u64, || {
+                        default_id.as_ref().is_some_and(|id| {
+                            cpal::default_host().default_output_device()
+                                .and_then(|d| d.id().ok()).is_some_and(|current| &current != id)
+                        })
+                    })
+            }
+            #[cfg(not(windows))]
             Stream::Device { .. } => self.lost.load(Ordering::Relaxed),
         }
     }
@@ -1627,7 +1670,7 @@ impl Player {
 }
 
 #[cfg(test)]
-mod clicks {
+pub(crate) mod clicks {
     use super::*;
     use std::collections::HashMap;
     use std::sync::mpsc;
@@ -1747,6 +1790,18 @@ mod clicks {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn detects_silent_device_loss_and_limits_endpoint_checks() {
+        let clock = OutputClock::new();
+        assert!(!clock.needs_reopen(100, || panic!()));
+        assert!(!clock.needs_reopen(1_500_000, || false));
+        assert!(!clock.needs_reopen(1_600_000, || panic!()));
+        assert!(clock.needs_reopen(2_600_000, || false));
+        clock.last_callback.store(2_999_000, Ordering::Relaxed);
+        assert!(clock.needs_reopen(3_000_000, || true));
+    }
+
+    #[test]
     fn only_errors_that_end_the_stream_count_as_a_lost_device() {
         for (kind, lost) in [
             (cpal::ErrorKind::DeviceNotAvailable, true),
@@ -1796,6 +1851,28 @@ mod blends {
         assert!(audio.windows(2).all(|p| (p[1] - p[0]).abs() < 0.001));
     }
 
+    #[test]
+    fn echo_stems_keep_the_same_downbeat_as_the_dry_mix() {
+        let track = || wav(RATE, 1, (0..RATE * 12).map(|_| 0.));
+        let player = Player::play_decoder(track(), 0, None, Default::default(), 1., "echo clock").unwrap();
+        let b = Blend {
+            leave_ms: 5000, length_ms: 4000, echo_handoff_ms: 2000, echo_ms: 625,
+            glide_ms: 2000, speed: 1.25, enter_ms: 0, ..blend(VolumeBlend::Smooth)
+        };
+        assert!(player.blend_into(track(), 0, b));
+        let data: Arc<[f32]> = vec![0.; RATE as usize * 8].into();
+        let stems = TransitionStems::prepare(b, data.clone(), Some(data.clone()));
+        assert!(Arc::ptr_eq(&stems.outro, &data));
+        for option in [Some(stems), None] {
+            player.set_instrumental(option);
+            let PlayerInner::Stream(stream) = &player.inner else { unreachable!() };
+            let mix = stream.shared.mix.lock().unwrap();
+            let next = mix.next.as_ref().unwrap();
+            assert_eq!(next.blend.glide_ms, 2000);
+            let q = next.song.queue.lock().unwrap();
+            assert!((q.tempo.position(next.length / 2) - stream.out_rate as f64 * 2.5).abs() < 1.);
+        }
+    }
     #[test]
     fn prepared_instrumental_allows_an_earlier_glide() {
         let track = || wav(RATE, 1, (0..RATE * 12).map(|_| 0.));
@@ -2035,6 +2112,100 @@ mod blends {
         Next { song, blend, leave: 44_100, length: 22_050, at: 0, wait_for_input: false, bypassed: false, backing: None }
     }
 
+    #[test]
+    #[ignore = "writes synthetic listening checks only to an explicit output directory"]
+    fn synthetic_listening_checks() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SPOTIRUST_LISTEN_DIR").unwrap());
+        for (name, period, echo) in [("pulse", 0.52, false), ("echo", 0.625, true), ("echo-free", 0.625, true), ("echo-reverse", 0.4, true), ("echo-balanced", 0.625, true), ("sync-120-96", 0.625, false)] {
+            let direct = name == "sync-120-96";
+            let balanced = name == "echo-balanced";
+            let timed = echo && name != "echo-free";
+            let signal = |step: f64, hz: f64| (0..RATE * 18).map(move |i| {
+                let t = i as f64 / RATE as f64;
+                let x = t.rem_euclid(step);
+                let tone = |hz: f64, t: f64| (std::f64::consts::TAU * hz * t).sin();
+                let pulse = 0.35 * tone(85., x) * (-24. * x).exp();
+                let tick = 0.08 * tone(1050., x) * (-120. * x).exp();
+                (pulse + tick + 0.09 * tone(hz, t)) as f32
+            });
+            let len = if balanced { 8000 } else if timed { 4000 } else if echo { 4500 } else { 8000 };
+            let b = if direct {
+                Blend { leave_ms: 2000, length_ms: 8000, speed: 1.25, bars: 4, glide_ms: 5000,
+                    eq: EqBlend::BassSwap, filter: FilterBlend::HighPassHalf, ..Blend::default() }
+            } else { Blend {
+                leave_ms: 2000, enter_ms: 0, length_ms: len, speed: if timed { (period * 2.) as f32 } else if echo { 1. } else { 1.04 },
+                eq: EqBlend::BassSwap, loop_ms: if echo { 0 } else { 4000 },
+                glide_ms: if timed { len as u32 / 2 } else if echo { 0 } else { 4000 },
+                echo_handoff_ms: if timed { len as u32 / 2 } else if echo { 2500 } else { 0 },
+                outgoing_beat_ms: if echo { 500 } else { 0 },
+                echo_ms: if echo { (period * 1000.) as u32 } else { 0 }, echo_amount: if echo { 0.13 } else { 0. },
+                echo_feedback: 0., ..Blend::default()
+            }};
+            let length = len * RATE as u64 / 1000;
+            let first = start(wav(RATE, 1, signal(0.5, 220.)), None);
+            first.queue.lock().unwrap().phrase = Some(Phrase::new(RATE, 1, length));
+            let mut mix = Mix::new(first, 1);
+            let tempo = Tempo::transition(0, &b, length, RATE);
+            let second = start(wav(RATE, 1, signal(period, 330.)), Some(tempo));
+            mix.next = Some(Next { leave: RATE as u64 * 2, length, ..next(second, b) });
+            let n = length as usize + (if direct { 8 } else { 3 }) * RATE as usize;
+            let mut out = play(&mut mix, &mut Blender::new(RATE, 1), n);
+            assert_eq!(mix.handovers, 1);
+            for (i, sample) in out.iter_mut().enumerate() {
+                assert!(sample.is_finite() && sample.abs() < 1.);
+                *sample *= (i.min(n-1-i) as f32 / 441.).min(1.);
+            }
+            let mut buf = b"RIFF".to_vec();
+            buf.extend((36 + n as u32 * 2).to_le_bytes());
+            buf.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            buf.extend([RATE, RATE * 2].map(u32::to_le_bytes).concat());
+            buf.extend(b"\x02\0\x10\0data");
+            buf.extend((n as u32 * 2).to_le_bytes());
+            buf.extend(out.iter().flat_map(|x| ((x * 32767.) as i16).to_le_bytes()));
+            std::fs::write(dir.join(format!("automix-{name}.wav")), buf).unwrap();
+        }
+    }
+    #[test]
+    #[ignore = "paced offline render with a concurrent synthetic detector workload"]
+    fn render_during_analysis() {
+        let signal = |hz: f64| (0..RATE * 4).map(move |n| {
+            (std::f64::consts::TAU * hz * n as f64 / RATE as f64).sin() as f32 * 0.3
+        });
+        let mut mix = Mix::new(start(wav(RATE, 1, signal(220.)), None), 1);
+        let mut blender = Blender::new(RATE, 1);
+        let b = Blend { glide_ms: 250, speed: 1.04, length_ms: 500, ..blend(VolumeBlend::Smooth) };
+        let tempo = Tempo::transition(22050, &b, 22050, RATE);
+        mix.next = Some(next(start(wav(RATE, 1, signal(330.)), Some(tempo)), b));
+        let mut detector = wav(RATE, 1, (0..RATE*18).map(|i| {
+            if i % 22050 < 330 { 0.8 } else { 0. }
+        }));
+        let (go, begin) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            begin.recv().unwrap();
+            let start = Instant::now();
+            for _ in 0..12 {
+                assert!(detector.edge_rhythm(18000, true).is_some());
+            }
+            start.elapsed()
+        });
+        let mut block = [0.; 441];
+        let mut elapsed = Vec::with_capacity(200);
+        let mut gaps = 0;
+        let start = Instant::now();
+        for i in 0..200 {
+            if i == 100 { go.send(()).unwrap(); }
+            let before = Instant::now();
+            let count = mix.fill(&mut block, &mut blender);
+            elapsed.push(before.elapsed());
+            if count != block.len() || !block.iter().any(|s| s.abs() > 0.01) { gaps += 1; }
+            assert!(block.iter().all(|x| x.is_finite() && x.abs() <= 1.));
+            thread::sleep(Duration::from_millis((i + 1) * 10).saturating_sub(start.elapsed()));
+        }
+        let analysis = worker.join().unwrap();
+        elapsed.sort();
+        eprintln!("200 x 10 ms: gaps {gaps}, p99 {:?}, max {:?}, 12 analyses {analysis:?}", elapsed[197], elapsed[199]);
+        assert_eq!((gaps, mix.handovers), (0, 1));
+    }
     #[test]
     fn the_position_in_the_song_is_right_at_another_speed_and_the_old_song_is_freed() {
         // The sound itself tells where it is from.

@@ -233,8 +233,10 @@ impl Separator {
             (blend.leave_ms, blend.length_ms)
         };
         let mut bytes = Self::prepare(decoder, start, span)?;
-        bytes[4..8].copy_from_slice(&blend.echo_handoff_ms.to_le_bytes());
-        bytes[8..12].copy_from_slice(&blend.echo_ms.to_le_bytes());
+        let pivot = if incoming { blend.intro_pivot_ms() } else { blend.echo_handoff_ms };
+        bytes[4..8].copy_from_slice(&pivot.to_le_bytes());
+        let beat = if incoming { blend.echo_ms } else { blend.echo_delay_ms().round() as u32 };
+        bytes[8..12].copy_from_slice(&beat.to_le_bytes());
         bytes[12] = incoming as u8;
         Ok(bytes)
     }

@@ -30,6 +30,30 @@ fn wallpaper_stays_opaque() {
             let screen = ctx.screen;
             region(ctx, "front", screen, |ui| {
                 ui.painter().fill(rect(120., 20., 32., 32.), 2., Color::WHITE);
+                let mut m = ui.ctx.theme.thick;
+                m.tint = Some(Color::white(0.9));
+                ui.painter().glass(&Glass::new(rect(320., 8., 116., 56.), 12., m));
+                let slot = rect(10., 90., 266., 34.);
+                let labels = ["Baja", "Predeterminado", "Máxima"];
+                let bar = choice_bar(ui, "quality", slot, &mut 1, &labels);
+                let expected: f32 = labels.iter().map(|s| ui.ctx.measure(s, 12.8, Weight::Semibold).x + 26.).sum();
+                assert!((bar.rect.width() - expected.min(slot.width())).abs() < 1.);
+                assert!((bar.rect.right() - slot.right()).abs() < 1.);
+            });
+            let mut m = ctx.theme.regular;
+            m.tint = Some(Color::white(0.9));
+            Panel::new("adjustable", rect(180., 8., 116., 56.)).adjustable(false).material(m).corner(12.).show(ctx, |_| {});
+            Panel::new("player", rect(320., 90., 116., 56.)).adjustable(true).material(m).corner(12.).show(ctx, |_| {});
+            let origin = rect(40., 96., 24., 24.);
+            let target = rect(180., 90., 116., 56.);
+            Panel::new("opening", target).reveal_from(origin).presence(0.5).padding(0.).show(ctx, |ui| {
+                assert_eq!(ui.available().width(), target.width());
+                if ui.ctx.theme.reduce_motion {
+                    assert_eq!(ui.available().center(), target.center());
+                } else {
+                    assert_eq!(ui.available().center(), origin.lerp(&target, 0.5).center());
+                    assert!(ui.opacity > 0. && ui.opacity < 0.5);
+                }
             });
         }
     }
@@ -52,16 +76,23 @@ fn wallpaper_stays_opaque() {
     layers.clarity = shell::DEFAULT_ARTWORK_CLARITY as f32 * 0.01;
     host.step(&mut layers, 0.02, &[]);
     let normal = sample(&host, 36);
+    let opaque = [sample(&host, 238), sample(&host, 378)];
+    let player = host.pixels()[(480 * 118 + 378) * 4];
     assert!(normal > dark + 20);
     assert!(sample(&host, 136) >= 254);
     layers.controls = 0.65;
     host.step(&mut layers, 0.02, &[]);
     assert_eq!(sample(&host, 36), normal);
-    assert!(sample(&host, 136) < 200);
+    assert!(sample(&host, 136) >= 254);
+    assert_eq!(sample(&host, 378), opaque[1]);
+    assert!(host.pixels()[(480 * 118 + 378) * 4] < player);
+    assert!(sample(&host, 238).abs_diff(normal) < opaque[0].abs_diff(normal) / 2);
     layers.clarity = 1.;
     host.step(&mut layers, 0.02, &[]);
     let bright = sample(&host, 36);
     assert!(bright > normal && bright < 160);
+    host.ctx.theme.reduce_motion = false;
+    host.step(&mut layers, 0.02, &[]);
 }
 
 impl App for Demo {
@@ -164,7 +195,7 @@ fn login_screens() {
     host.step(&mut app, 0.04, &[E::Key(Key::Enter)]);
     host.settle(&mut app, 0.6);
     assert!(app.welcome.as_ref().is_some_and(updater::News::visible));
-    save(&host, "release-0.2.12.png");
+    save(&host, concat!("release-", env!("CARGO_PKG_VERSION"), ".png"));
     host.step(&mut app, 0.03, &[E::PointerMoved(vec2(360., 285.))]);
     host.step(&mut app, 0.03, &[E::Scroll(vec2(0., -600.))]);
     host.settle(&mut app, 0.65);
@@ -316,7 +347,7 @@ async fn live_profile_and_sign_out_dialog() {
         assert!(app.0.v.menu_exit.is_some());
         host.step(app, 0.06, &[E::Key(Key::F11)]);
         assert!(app.0.v.menu.is_some() && !app.0.v.fullscreen);
-        host.settle(app, 0.2);
+        host.settle(app, 0.32);
         assert!(app.0.v.menu.is_none() && !app.0.v.logout);
     };
     let dj = app.0.dj.anchor.center();
@@ -339,7 +370,7 @@ async fn live_profile_and_sign_out_dialog() {
         image::imageops::crop_imm(&frame, 230, 180, 640, 400)
             .to_image().save(PathBuf::from(dir).join("sign-out-closing.png")).unwrap();
     }
-    host.settle(&mut app, 0.2);
+    host.settle(&mut app, 0.32);
     assert!(app.0.v.menu.is_none() && !app.0.v.logout);
     open(&mut host, &mut app);
     click(&mut host, &mut app, dj);
@@ -355,7 +386,7 @@ async fn live_profile_and_sign_out_dialog() {
     open(&mut host, &mut app);
     click(&mut host, &mut app, vec2(660., 425.));
     assert!(!app.0.v.logout);
-    host.settle(&mut app, 0.22);
+    host.settle(&mut app, 0.38);
     assert!(app.0.v.menu.is_none() && app.0.v.logout);
     app.0.v.logout = false;
     app.0.extra.reduce = true;

@@ -23,7 +23,8 @@ pub(crate) fn pair(a: &str, b: &str) -> String {
 pub enum Loaded {
     Tempos(Option<HashMap<String, Tempo>>),
     Grid(String, Option<Grid>),
-    Edge(usize, String, Option<Grid>),
+    Edge(usize, u64, Option<Grid>),
+    LocalChanged(usize, u64),
 }
 pub(crate) enum MixAction {
     Close,
@@ -205,6 +206,137 @@ struct AutoInputs {
     requested: bool,
 }
 
+// One cache per side. Only successful analysis data survives a queue change.
+// Never keep PCM, decoders or tasks in the history.
+#[derive(Clone, PartialEq, Eq)]
+struct EdgeKey {
+    uri: String,
+    duration: u64,
+    librosa: bool,
+}
+
+#[derive(Default)]
+struct EdgeCache {
+    active: Option<EdgeKey>,
+    generation: u64,
+    pending: bool,
+    recent: Vec<(EdgeKey, Arc<Grid>)>,
+}
+
+impl EdgeCache {
+    fn reset(&mut self) {
+        // Local URIs encode tags and duration, not a file identity. Never reuse
+        // a result after leaving a local track and reopening it.
+        if let Some(old) = self.active.take().filter(|k| spotirust_core::local_files::is_local_uri(&k.uri)) {
+            self.recent.retain(|(k, _)| k != &old);
+        }
+        self.pending = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn lookup(&mut self, key: &EdgeKey) -> Option<Arc<Grid>> {
+        let i = self.recent.iter().position(|(k, _)| k == key)?;
+        let item = self.recent.remove(i);
+        let grid = item.1.clone();
+        self.recent.push(item);
+        Some(grid)
+    }
+
+    fn finish(&mut self, generation: u64, grid: Option<Grid>) -> bool {
+        let Some(key) = &self.active else { return false };
+        if generation != self.generation { return false; }
+        self.pending = false;
+        if let Some(grid) = grid.filter(|g| !g.beats.is_empty()) {
+            if self.recent.len() == MAX_GRIDS / 2 {
+                self.recent.remove(0);
+            }
+            self.recent.push((key.clone(), Arc::new(grid)));
+        }
+        true
+    }
+}
+
+// The native detector only supplies beats. Preserve any measured levels for
+// silence trimming and bass handover without changing the editor grid.
+fn edge_levels(edge: Arc<Grid>, base: Option<&Grid>) -> Arc<Grid> {
+    if edge.wave.is_empty() {
+        if let Some(base) = base.filter(|g| !g.wave.is_empty()) {
+            return Arc::new(Grid { beats: edge.beats.clone(), wave: base.wave.clone() });
+        }
+    }
+    edge
+}
+
+// Use only already available key metadata. Keep the requested length for
+// compatible or unknown keys and reduce long harmonic clashes by one step.
+fn harmonic_length(length: MixLength, a: &str, b: &str) -> MixLength {
+    fn parse(s: &str) -> Option<(u8, char)> {
+        let mode = s.chars().last().filter(|c| matches!(c, 'A' | 'B'))?;
+        let n = s.strip_suffix(mode)?.parse::<u8>().ok()?;
+        (1..=12).contains(&n).then_some((n, mode))
+    }
+    let Some(((x, m), (y, n))) = parse(a).zip(parse(b)) else { return length };
+    if x == y || (m == n && matches!(x.abs_diff(y), 1 | 11)) {
+        return length;
+    }
+    match length {
+        MixLength::Long => MixLength::Balanced,
+        MixLength::Balanced | MixLength::Short => MixLength::Short,
+    }
+}
+
+fn on_time(previous: Option<Blend>, candidate: Option<Blend>, position: u64) -> Option<Blend> {
+    match (previous, candidate) {
+        (Some(old), Some(new)) if new.leave_ms < position && old.leave_ms >= position => Some(old),
+        _ => candidate,
+    }
+}
+static NATIVE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn native_job<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let permit = NATIVE_SLOT.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        // Aborting a Tokio parent does not stop a running blocking closure.
+        let _permit = permit;
+        work()
+    }).await.ok()
+}
+
+#[derive(PartialEq, Eq, Clone)]
+struct FileStamp(u64, std::time::SystemTime, Option<std::time::SystemTime>);
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = path.metadata().ok()?;
+    Some(FileStamp(meta.len(), meta.modified().ok()?, meta.created().ok()))
+}
+
+#[derive(Clone)]
+struct LocalStamp {
+    registry: Option<FileStamp>,
+    path: Option<std::path::PathBuf>,
+    file: Option<FileStamp>,
+}
+
+impl LocalStamp {
+    async fn read(uri: String) -> Option<Self> {
+        tokio::task::spawn_blocking(move || {
+            use spotirust_core::local_files;
+            let registry = file_stamp(&local_files::registry_path());
+            let path = local_files::path_for_uri(&uri);
+            let file = path.as_deref().and_then(file_stamp);
+            Self { registry, path, file }
+        }).await.ok()
+    }
+
+    async fn changed(&self) -> bool {
+        let old = self.clone();
+        tokio::task::spawn_blocking(move || {
+            old.registry != file_stamp(&spotirust_core::local_files::registry_path())
+                || old.file != old.path.as_deref().and_then(file_stamp)
+        }).await.unwrap_or(false)
+    }
+}
+
 pub struct Mixer {
     #[cfg(windows)]
     pub ai: ai_mix::Controller,
@@ -219,7 +351,7 @@ pub struct Mixer {
     /// Inputs for the automatic plan in `sent`. Avoid scanning beat grids each frame.
     automatic: Option<AutoInputs>,
     /// Only the two edges in the current queue pair. Keep estimates out of the editor.
-    edges: [Option<(String, Option<Arc<Grid>>)>; 2],
+    edges: [EdgeCache; 2],
     edge_jobs: [Option<tokio::task::JoinHandle<()>>; 2],
     pub(crate) editor: Option<Editor>,
     pub(crate) confirm: Option<MixAction>,
@@ -241,7 +373,7 @@ impl Default for Mixer {
             #[cfg(not(windows))]
             librosa: false,
             tempos: HashMap::new(), asked: HashSet::new(), grids: HashMap::new(), retry: None,
-            sent: None, automatic: None, edges: [None, None], edge_jobs: [None, None],
+            sent: None, automatic: None, edges: Default::default(), edge_jobs: [None, None],
             editor: None, confirm: None, panel_width: None, ticking: None, tx, rx,
         }
     }
@@ -260,7 +392,8 @@ impl Mixer {
     pub(crate) fn analyzing(&self, pair: &[String; 2]) -> bool {
         self.automatic.is_some() && pair.iter().enumerate().any(|(side, uri)| {
             self.grids.get(uri).is_some_and(Option::is_none)
-                || (self.edges[side].as_ref().is_some_and(|(u, _)| u == uri)
+                || (self.edges[side].active.as_ref().is_some_and(|k| &k.uri == uri)
+                    && self.edges[side].pending
                     && self.edge_jobs[side].as_ref().is_some_and(|job| !job.is_finished()))
         })
     }
@@ -430,24 +563,34 @@ impl Desk {
         let uri = &track.uri;
         let grid = self.grid(uri);
         let librosa = self.mixer.librosa;
-        let reliable = grid.as_ref().is_some_and(|g| g.beats.len() >= 9);
-        if !librosa && (reliable || self.mixer.grids.get(uri).is_some_and(Option::is_none)) {
+        let reliable = grid.as_ref().is_some_and(|g| g.supports_mix_edge(track.duration_ms, side == 1));
+        let m = &mut self.mixer;
+        let key = EdgeKey { uri: uri.clone(), duration: track.duration_ms, librosa };
+        let cache = &mut m.edges[side];
+        let same = cache.active.as_ref() == Some(&key);
+        if !same {
+            if let Some(job) = m.edge_jobs[side].take() { job.abort(); }
+            cache.reset();
+        }
+        if !librosa && reliable { return grid; }
+        if let Some(hit) = cache.lookup(&key) {
+            cache.active = Some(key);
+            if reliable && !hit.supports_mix_edge(track.duration_ms, side == 1) { return grid; }
+            return Some(edge_levels(hit, grid.as_deref()));
+        }
+        if same || (!librosa && m.grids.get(uri).is_some_and(Option::is_none)) {
             return grid;
         }
-        let m = &mut self.mixer;
-        if let Some((_, edge)) = m.edges[side].as_ref().filter(|(u, _)| u == uri) {
-            return edge.clone().or(grid);
-        }
         if side == 1 && uri.starts_with("spotify:track:") {
-            // A new Play Next item can replace the track the player already warmed.
             self.player.prefetch(uri);
         }
-        if let Some(job) = m.edge_jobs[side].take() {
-            job.abort();
-        }
-        m.edges[side] = Some((uri.clone(), None));
+        cache.active = Some(key);
+        cache.pending = true;
+        let generation = cache.generation;
         let (tx, uri, duration) = (m.tx.clone(), uri.clone(), track.duration_ms);
         m.edge_jobs[side] = Some(tokio::spawn(async move {
+            let local = spotirust_core::local_files::is_local_uri(&uri);
+            let initial = if local { LocalStamp::read(uri.clone()).await } else { None };
             // The queue may still be filling its cache. Never start a second download.
             let mut result = None;
             for delay in [0, 500, 1500, 3500, 7500] {
@@ -458,12 +601,28 @@ impl Desk {
                     if result.is_some() || reliable { break; }
                 }
                 let id = uri.clone();
-                result = tokio::task::spawn_blocking(move || {
+                result = native_job(move || {
                     spotirust_core::mix::cached_beats(&id, duration, side == 1)
-                }).await.ok().flatten();
+                }).await.flatten();
                 if result.is_some() || uri.starts_with("spotify:local:") { break; }
             }
-            let _ = tx.send(Loaded::Edge(side, uri, result.filter(|g| !g.beats.is_empty())));
+            if let Some(stamp) = &initial {
+                if stamp.changed().await {
+                    let _ = tx.send(Loaded::LocalChanged(side, generation));
+                    return;
+                }
+            }
+            if tx.send(Loaded::Edge(side, generation, result)).is_err() { return; }
+            // Watch only the current pair. No filesystem calls on GUI/audio threads.
+            if let Some(stamp) = initial {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if stamp.changed().await {
+                        let _ = tx.send(Loaded::LocalChanged(side, generation));
+                        break;
+                    }
+                }
+            }
         }));
         grid
     }
@@ -523,7 +682,12 @@ impl Desk {
         while let Ok(loaded) = self.mixer.rx.try_recv() {
             let m = &mut self.mixer;
             match loaded {
-                Loaded::Tempos(Some(all)) => m.tempos.extend(all),
+                Loaded::Tempos(Some(all)) => {
+                    if m.sent.as_ref().is_some_and(|(_, songs, _)| songs.iter().any(|u| all.contains_key(u))) {
+                        m.automatic = None;
+                    }
+                    m.tempos.extend(all);
+                }
                 Loaded::Tempos(None) => {
                     m.asked.clear();
                     m.retry = Some(Instant::now())
@@ -539,9 +703,14 @@ impl Desk {
                     m.automatic = None;
                     m.retry = Some(Instant::now())
                 }
-                Loaded::Edge(side, uri, grid) => {
-                    if let Some((_, edge)) = m.edges[side].as_mut().filter(|(u, _)| u == &uri) {
-                        *edge = grid.map(Arc::new);
+                Loaded::LocalChanged(side, generation) => {
+                    if m.edges[side].generation == generation {
+                        m.edges[side].reset();
+                        m.automatic = None;
+                    }
+                }
+                Loaded::Edge(side, generation, grid) => {
+                    if m.edges[side].finish(generation, grid) {
                         m.automatic = None;
                     }
                 }
@@ -586,7 +755,9 @@ impl Desk {
                 let requested = (same && self.mixer.automatic.is_some_and(|p| p.requested))
                     || (audio.is_playing() && (audio.position_ms >= 1_500 || a.duration_ms < 30_000))
                     || (self.route == Route::Settings && self.v.settings_tab == SettingsTab::AutoMix);
-                let length = self.extra.automix_length;
+                let length = harmonic_length(self.extra.automix_length,
+                    self.tempo(&a.uri).map_or("", |t| t.key.as_str()),
+                    self.tempo(&b.uri).map_or("", |t| t.key.as_str()));
                 automatic = Some(AutoInputs { length, durations: [a.duration_ms, b.duration_ms], requested });
                 if same && automatic == self.mixer.automatic {
                     return;
@@ -603,7 +774,14 @@ impl Desk {
                     bpm: 0.,
                     grid: grids[i].as_deref(),
                 };
-                blend = automix(&song(a, 0), &song(b, 1), length);
+                let old = self.mixer.sent.as_ref().filter(|_| same).map(|p| p.2);
+                blend = on_time(old, automix(&song(a, 0), &song(b, 1), length), audio.position_ms);
+            }
+        }
+        if !automatic.is_some_and(|a| a.requested) {
+            for side in 0..2 {
+                if let Some(job) = self.mixer.edge_jobs[side].take() { job.abort(); }
+                if self.mixer.edges[side].active.is_some() { self.mixer.edges[side].reset(); }
             }
         }
         self.mixer.automatic = automatic;
@@ -983,5 +1161,181 @@ fn songs_cross_in_the_middle() {
     }
     for volume in [VolumeBlend::Smooth, VolumeBlend::Linear, VolumeBlend::Cut] {
         assert!((gain(0, volume, 0.4999) - gain(1, volume, 0.5001)).abs() < 0.01, "{volume:?} is the same for both");
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    fn key(i: u64) -> EdgeKey {
+        EdgeKey { uri: format!("synthetic-{i}"), duration: 120000, librosa: false }
+    }
+
+    fn beats() -> Grid {
+        Grid { beats: vec![(100, true), (600, false)], wave: vec![] }
+    }
+
+    #[test]
+    fn bounded_reuse_and_invalidation() {
+        let mut cache = EdgeCache::default();
+        for i in 0..4 {
+            cache.reset();
+            cache.active = Some(key(i));
+            assert!(cache.finish(cache.generation, Some(beats())));
+        }
+        let reused = cache.lookup(&key(0)).unwrap();
+        let stale = cache.generation;
+        cache.reset();
+        cache.active = Some(key(4));
+        assert!(!cache.finish(stale, Some(beats())));
+        assert!(cache.lookup(&key(4)).is_none());
+        assert!(cache.finish(cache.generation, Some(beats())));
+        assert!(cache.lookup(&key(1)).is_none());
+        assert!(cache.lookup(&EdgeKey { duration: 10, ..key(0) }).is_none());
+        assert!(cache.lookup(&EdgeKey { librosa: true, ..key(0) }).is_none());
+        for _ in 0..1000 {
+            assert!(Arc::ptr_eq(&reused, &cache.lookup(&key(0)).unwrap()));
+        }
+        assert_eq!(cache.recent.len(), 4);
+    }
+
+    #[test]
+    fn native_grid_uses_measured_bass_for_the_handover() {
+        let grid = Arc::new(Grid {
+            beats: (0..=240).map(|i| (i * 500, i % 4 == 0)).collect(),
+            wave: vec![],
+        });
+        let mut base = Grid { beats: vec![], wave: vec![[100; 3]; 1200] };
+        base.wave[..120].fill([5, 80, 90]);
+        let incoming = edge_levels(grid.clone(), Some(&base));
+        let a = Song { duration_ms: 120000, bpm: 0., grid: Some(&grid) };
+        let b = Song { duration_ms: 120000, bpm: 0., grid: Some(&incoming) };
+        assert_eq!(automix(&a, &a, MixLength::Balanced).unwrap().eq, EqBlend::BassSwap);
+        assert_eq!(automix(&a, &b, MixLength::Balanced).unwrap().eq, EqBlend::BassSwapAtEnd);
+    }
+    #[tokio::test]
+    async fn rapid_queue_changes_cancel_waiters_and_ignore_stale_results() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let running = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let launch = |gate: Option<std::sync::mpsc::Receiver<()>>| {
+            let (starts, running, maximum) = (starts.clone(), running.clone(), maximum.clone());
+            tokio::spawn(native_job(move || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                maximum.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                if let Some(rx) = gate { rx.recv_timeout(Duration::from_secs(3)).unwrap(); }
+                running.fetch_sub(1, Ordering::SeqCst);
+                beats()
+            }))
+        };
+        let mut cache = EdgeCache::default();
+        cache.active = Some(key(0));
+        let a = cache.generation;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slow = launch(Some(rx));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while starts.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        slow.abort();
+        cache.reset();
+        cache.active = Some(key(1));
+        let b = cache.generation;
+        let queued = launch(None);
+        tokio::task::yield_now().await;
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        cache.reset();
+        cache.active = Some(key(0));
+        let current = launch(None);
+        assert!(!cache.finish(a, Some(beats())) && !cache.finish(b, Some(beats())));
+        tx.send(()).unwrap();
+        assert!(cache.finish(cache.generation, current.await.unwrap()));
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(maximum.load(Ordering::SeqCst), 1);
+        let disabled = cache.generation;
+        let (stop, wait) = std::sync::mpsc::channel();
+        let pending = launch(Some(wait));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while starts.load(Ordering::SeqCst) != 3 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        pending.abort();
+        cache.reset();
+        stop.send(()).unwrap();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        assert!(!cache.finish(disabled, Some(beats())));
+        eprintln!("A-B-A: 3 scheduled, 2 started, peak 1, stale accepted 0");
+    }
+
+    #[test]
+    fn local_reopen_and_hot_lookup() {
+        let mut cache = EdgeCache::default();
+        let mut local = key(0);
+        local.uri = "spotify:local:synthetic".into();
+        cache.active = Some(local.clone());
+        assert!(cache.finish(0, Some(beats())));
+        assert!(cache.lookup(&local).is_some());
+        cache.reset();
+        assert!(cache.lookup(&local).is_none());
+        let k = key(1);
+        cache.active = Some(k.clone());
+        cache.finish(cache.generation, Some(beats()));
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            std::hint::black_box(cache.lookup(&k).unwrap());
+        }
+        eprintln!("100000 hot lookups: {:?}", start.elapsed());
+    }
+    #[test]
+    fn harmonic_metadata_and_late_results() {
+        for (a, b) in [("12A", "1A"), ("8B", "8A"), ("7A", "8A"), ("", "4A"), ("0A", "4A")] {
+            assert_eq!(harmonic_length(MixLength::Long, a, b), MixLength::Long);
+        }
+        assert_eq!(harmonic_length(MixLength::Long, "1A", "7B"), MixLength::Balanced);
+        let old = Blend { leave_ms: 110000, ..Blend::default() };
+        let long = Blend { leave_ms: 96000, ..Blend::default() };
+        assert_eq!(on_time(Some(old), Some(long), 100000), Some(old));
+        assert_eq!(on_time(Some(old), Some(long), 95000), Some(long));
+    }
+    #[tokio::test]
+    async fn same_size_replacement_invalidates_local_analysis() {
+        let path = std::env::current_exe().unwrap().with_extension("synthetic-edge.wav");
+        let write = |period: usize| {
+            let mut wav = b"RIFF".to_vec();
+            wav.extend(16036u32.to_le_bytes());
+            wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            wav.extend([8000u32, 16000].map(u32::to_le_bytes).concat());
+            wav.extend(b"\x02\0\x10\0data");
+            wav.extend(16000u32.to_le_bytes());
+            wav.extend((0..8000).flat_map(|i| (if i % period == 0 { 9000i16 } else { 0 }).to_le_bytes()));
+            std::fs::write(&path, wav).unwrap();
+        };
+        write(4000);
+        let stamp = LocalStamp {
+            registry: file_stamp(&spotirust_core::local_files::registry_path()),
+            path: Some(path.clone()), file: file_stamp(&path),
+        };
+        assert!(!stamp.changed().await);
+        write(3200);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        drop(file);
+        assert!(stamp.changed().await);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn failed_jobs_are_not_cached_and_levels_survive() {
+        let mut cache = EdgeCache::default();
+        cache.active = Some(key(0));
+        assert!(cache.finish(0, None));
+        assert!(cache.lookup(&key(0)).is_none());
+        let base = Grid { beats: vec![], wave: vec![[0; 3], [90; 3]] };
+        let edge = Arc::new(beats());
+        let combined = edge_levels(edge.clone(), Some(&base));
+        assert_eq!(combined.wave, base.wave);
+        assert_eq!(combined.beats, edge.beats);
+        assert!(edge.wave.is_empty() && base.beats.is_empty());
+        assert!(Arc::ptr_eq(&combined, &edge_levels(combined.clone(), Some(&base))));
     }
 }

@@ -3,6 +3,20 @@ use actions::{PlaylistPosition as Position, RootlistPosition as Root};
 use changes::Change;
 use rust_glass::geometry::smoothstep;
 
+const MENU_SECONDS: f64 = 0.29;
+const SUB_SECONDS: f64 = 0.24;
+
+// Reverse from the current frame, including a dismissal halfway through opening.
+fn menu_phase(now: f64, start: f64, exit: Option<f64>, duration: f64) -> f32 {
+    let turn = exit.unwrap_or(now);
+    (((turn - start).clamp(0., duration) - (now - turn)) / duration).clamp(0., 1.) as f32
+}
+
+fn submenu_dot(row: Rect, panel: Rect) -> Rect {
+    let x = if panel.center().x < row.center().x { row.left() } else { row.right() };
+    Rect::from_center_size(vec2(x, row.center().y), vec2(6., 6.))
+}
+
 pub struct MenuExit {
     at: f64,
     confirmed: bool,
@@ -236,6 +250,7 @@ impl Desk {
         self.v.menu_time = ctx.time;
         self.v.menu_pos = ctx.pointer_or(ctx.screen.center());
         self.v.submenu = None;
+        self.v.submenu_exit = None;
         self.v.submenu_time = ctx.time;
         ctx.set_focus(None);
         ctx.request_repaint()
@@ -701,12 +716,10 @@ impl Desk {
     }
 
     fn dismiss_menu(&mut self, ctx: &mut Context, menu: Menu, confirmed: bool) {
-        if matches!(menu, Edit { .. }) {
-            self.v.create_add_track = None;
-        }
         ctx.set_focus(None);
         ctx.request_repaint();
         if ctx.theme.reduce_motion {
+            self.v.submenu = None;
             self.v.logout = confirmed && matches!(menu, Logout);
         } else {
             self.v.menu_exit = Some(MenuExit {
@@ -886,11 +899,13 @@ impl Desk {
             }
         }
         let closing = self.v.menu_exit.is_some();
-        let entered = |now: f64| ((now - self.v.menu_time) / 0.18).clamp(0., 1.) as f32;
-        let appear = |t: f32| 1. - (1. - t).powi(3);
-        let (t, presence) = if let Some(exit) = &self.v.menu_exit {
-            let progress = ((ctx.time - exit.at) / 0.15) as f32;
-            if progress >= 1. || ctx.theme.reduce_motion {
+        let origin = Rect::from_center_size(self.v.menu_pos, vec2(6., 6.));
+        let t = if ctx.theme.reduce_motion { 1. } else {
+            menu_phase(ctx.time, self.v.menu_time, self.v.menu_exit.as_ref().map(|e| e.at), MENU_SECONDS)
+        };
+        let presence = smoothstep(0., 1., t);
+        if let Some(exit) = &self.v.menu_exit {
+            if t <= 0. || ctx.theme.reduce_motion {
                 self.v.logout = exit.confirmed && matches!(m, Logout);
                 self.v.menu_exit = None;
                 self.v.submenu = None;
@@ -898,29 +913,20 @@ impl Desk {
                 ctx.request_repaint();
                 return;
             }
-            let from = entered(exit.at);
-            let fade = 1. - smoothstep(0., 1., progress);
-            (from * (1. - progress), appear(from) * fade)
-        } else if ctx.theme.reduce_motion {
-            (1., 1.)
-        } else {
-            let t = entered(ctx.time);
-            (t, appear(t))
-        };
+        }
         if t < 1. || closing {
             ctx.request_repaint();
         }
         let mut escape = ctx.input.take_key(Key::Escape);
         if matches!(m, Logout) {
-            match sign_out_dialog(ctx, self.v.menu_time, t, presence, closing, escape) {
+            match sign_out_dialog(ctx, origin, self.v.menu_time, t, presence, closing, escape) {
                 Some(confirmed) if !closing => self.dismiss_menu(ctx, m, confirmed),
                 _ => self.v.menu = Some(m),
             }
             return;
         }
-        if !closing && escape && self.v.submenu.is_some() {
-            self.v.submenu = None;
-            self.v.submenu_time = ctx.time;
+        if !closing && escape && self.v.submenu.is_some() && self.v.submenu_exit.is_none() {
+            self.v.submenu_exit = Some(ctx.time);
             escape = false;
             ctx.set_focus(None);
             ctx.request_repaint();
@@ -963,13 +969,12 @@ impl Desk {
         let mut pick_action: Option<PickAction> = None;
         let mut open_sub: Option<(SubKind, Rect)> = None;
         let mut plain_hover = false;
-        let offset = 1. - presence;
-        let panel_rect = area.scale_from_center(1. - 0.08 * offset, 1. - 0.12 * offset);
         if dialog {
             ctx.clear_focus_list();
         }
-        Panel::new(("options", self.v.menu_time.to_bits()), panel_rect)
-            .presence(1. - offset)
+        Panel::new(("options", self.v.menu_time.to_bits()), area)
+            .reveal_from(origin)
+            .presence(presence)
             .order(Order::Popup)
             .padding(pad)
             .corner(if dialog { 24. } else { 22. })
@@ -1139,7 +1144,7 @@ impl Desk {
                                     Weight::Medium,
                                     text_color,
                                 );
-                                if r.hovered {
+                                if r.hovered && t >= 1. && !closing {
                                     if let Some(kind) = entry.submenu.clone() {
                                         open_sub = Some((kind, b));
                                     } else if entry.action.is_some() {
@@ -1174,12 +1179,14 @@ impl Desk {
                     self.submenu_size(ctx, &sub)
                 };
                 self.v.submenu_pos = Self::submenu_pos(ctx, anchor, size);
+                self.v.submenu_anchor = anchor;
                 self.v.submenu_time = ctx.time;
+                self.v.submenu_exit = None;
                 submenu = Some(sub);
                 ctx.request_repaint();
             }
-        } else if plain_hover {
-            submenu = None;
+        } else if plain_hover && submenu.is_some() {
+            self.v.submenu_exit.get_or_insert(ctx.time);
         }
         if let Some(mut sub) = submenu {
             let size = self.submenu_size(ctx, &sub);
@@ -1198,27 +1205,27 @@ impl Desk {
             );
             self.v.submenu_pos = pos;
             let rect = Rect::from_min_size(pos, size);
-            let sub_presence = if closing {
-                presence
-            } else if ctx.theme.reduce_motion {
-                1.
+            let exit = self.v.submenu_exit.or_else(|| self.v.menu_exit.as_ref().map(|e| e.at));
+            let phase = if ctx.theme.reduce_motion {
+                if exit.is_some() { 0. } else { 1. }
             } else {
-                appear(((ctx.time - self.v.submenu_time) / 0.14).clamp(0., 1.) as f32)
+                menu_phase(ctx.time, self.v.submenu_time, exit, SUB_SECONDS)
             };
-            if sub_presence < 1. || closing {
+            let sub_presence = smoothstep(0., 1., phase);
+            if phase < 1. || exit.is_some() {
                 ctx.request_repaint();
             }
             if sub_presence > 0.001 {
                 Panel::new(("submenu", self.v.submenu_time.to_bits()), rect)
+                    .reveal_from(submenu_dot(self.v.submenu_anchor, rect))
                     .presence(sub_presence)
                     .order(Order::Popup)
                     .padding(MENU_PAD)
                     .corner(22.)
                     .show(ctx, |ui| {
-                        if closing || close {
+                        if exit.is_some() || close {
                             freeze_menu(ui);
                         }
-                        ui.opacity *= sub_presence;
                         let action = self.draw_submenu(ui, &mut sub);
                         match action {
                             Some(SubAction::Do(d)) => selected = Some(d),
@@ -1227,11 +1234,7 @@ impl Desk {
                         }
                     });
             }
-            let consumed = selected.is_some() || pick_action.is_some();
-            let keep_pick = pick_action
-                .as_ref()
-                .is_some_and(|a| matches!(a, PickAction::Back | PickAction::OpenFolder(_)));
-            if !closing && selected.is_none() && !close && (!consumed || keep_pick) {
+            if exit.is_none() || phase > 0. {
                 self.v.submenu = Some(sub);
             }
         }
@@ -1261,7 +1264,7 @@ impl Desk {
                     self.v.menu = Some(m);
                 }
                 PickAction::Add(item, track) => {
-                    self.v.submenu = None;
+                    self.dismiss_menu(ctx, m, false);
                     ctx.set_focus(None);
                     if item.kind == LibraryKind::LikedSongs {
                         if !self.saved(&track.uri) {
@@ -1288,7 +1291,7 @@ impl Desk {
                 }
             }
         } else if let Some(d) = selected {
-            self.v.submenu = None;
+            self.dismiss_menu(ctx, m.clone(), false);
             ctx.set_focus(None);
             match d {
                 Do::Change(Change::Like(t, _)) => self.like(ctx, &t),
@@ -1435,7 +1438,9 @@ impl Desk {
                 }
             }
         } else if close {
-            self.v.submenu = None;
+            if matches!(m, Edit { .. }) {
+                self.v.create_add_track = None;
+            }
             self.dismiss_menu(ctx, m, false);
         } else {
             self.v.menu = Some(m);
@@ -1713,6 +1718,27 @@ fn submenu_divider(ui: &mut Ui, label: &str, danger: bool) -> bool {
     submenu_row(ui, label, None, danger).clicked
 }
 
+#[test]
+fn menu_motion_reverses_at_row_edge() {
+    let row = rect(300., 200., 260., 40.);
+    for (x, edge) in [(52., 300.), (568., 560.)] {
+        let panel = rect(x, 100., 240., 300.);
+        let origin = submenu_dot(row, panel);
+        assert_eq!(origin.center(), vec2(edge, 220.));
+        for duration in [MENU_SECONDS, SUB_SECONDS] {
+            for frame in 0..=20 {
+                let at = duration * frame as f64 / 20.;
+                let forward = menu_phase(at, 0., None, duration);
+                let back = menu_phase(2. + duration - at, 0., Some(2.), duration);
+                assert!((forward - back).abs() < 1e-6);
+                let turn = menu_phase(at, 0., Some(at), duration);
+                assert_eq!(forward, turn);
+                assert_eq!(menu_phase(at * 2., 0., Some(at), duration), 0.);
+            }
+        }
+    }
+}
+
 fn freeze_menu(ui: &mut Ui) {
     ui.enabled = false;
     // Cancel rust-glass's disabled tint; the panel already fades its contents.
@@ -1721,6 +1747,7 @@ fn freeze_menu(ui: &mut Ui) {
 
 fn sign_out_dialog(
     ctx: &mut Context,
+    origin: Rect,
     opened: f64,
     t: f32,
     presence: f32,
@@ -1743,9 +1770,8 @@ fn sign_out_dialog(
     }
     ctx.painter(layer, screen)
         .fill(screen, 0., Color::black(0.42 * t));
-    let offset = 1. - presence;
-    let panel = area.scale_from_center(1. - 0.08 * offset, 1. - 0.12 * offset);
-    Panel::new("sign-out", panel)
+    Panel::new("sign-out", area)
+        .reveal_from(origin)
         .order(Order::Popup)
         .presence(presence)
         .corner(36.)

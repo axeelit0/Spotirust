@@ -90,7 +90,7 @@ pub(super) fn slide(ui: &mut Ui, a: Rect, page: usize, since: f64) {
                         .fade(if x > phase { 0.48 } else { 1. }),
                 );
             }
-            (tr("AutoMix · Beta"), tr("Blend the end of one song into the next. Preview the transition in Playback settings."))
+            (tr("AutoMix"), tr("Blend the end of one song into the next. Preview the transition in Playback settings."))
         }
     };
     center(

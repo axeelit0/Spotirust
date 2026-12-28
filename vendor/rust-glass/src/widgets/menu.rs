@@ -166,13 +166,14 @@ impl<'a> MenuButton<'a> {
         let mut s = ui.surface;
         if ui.surface.is_glass() {
             let c = s.fill_color();
-            ui.painter().fill(gel.rect, Corner::Capsule, c.fade(fade * (1.0 + 0.5 * gel.hover)));
+            let alpha = if self.chevron { 1. - ui.ctx.paint.controls } else { 1. };
+            ui.painter().fill(gel.rect, Corner::Capsule, c.fade(alpha * fade * (1.0 + 0.5 * gel.hover)));
         } else {
             let mut g = Glass::new(gel.rect, Corner::Capsule, ui.ctx.theme.regular);
             s = ui.ctx.prepare_glass(r.id, &mut g, true).surface();
             gel.apply(&mut g);
             g.presence = fade;
-            ui.painter().glass(&g);
+            if self.chevron { ui.painter().control_glass(&g, false); } else { ui.painter().glass(&g); }
         }
         let c = s.text_color().fade(fade);
         let content = l.size.x + iw + gap + cw;

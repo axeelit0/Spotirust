@@ -33,7 +33,8 @@ fn main(@builtin(workgroup_id) id: vec3u) {
     let i = info.first + id.x;
     let r = probes[i].rect;
     let size = max(r.zw - r.xy, vec2f(1.0));
-    let lod = clamp(log2(max(size.x, size.y) / f32(N)), 0.0, 4.0);
+    let logical = clamp(log2(max(size.x, size.y) / f32(N)), 0.0, 4.0);
+    let lod = max(0.0, logical - f32(6u - textureNumLevels(backdrop)));
     var m = 0.0;
     var m2 = 0.0;
     for (var y = 0; y < N; y++) {

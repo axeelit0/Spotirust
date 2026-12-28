@@ -866,10 +866,6 @@ mod imp {
     }
 
     fn hide_window() {
-        let window = WINDOW.with(|slot| slot.borrow().clone());
-        if let Some(window) = window {
-            window.set_visible(false);
-        }
         push(Command::Hide);
     }
 

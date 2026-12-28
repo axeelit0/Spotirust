@@ -86,8 +86,16 @@ impl Widget for Segmented<'_> {
             natural.iter().cloned().fold(0.0, f32::max) * n as f32
         };
         let w = self.width.unwrap_or(total).min(ui.available_width().max(60.0));
-        let mut widths: Vec<f32> =
-            if self.fit { natural.iter().map(|x| x * w / total).collect() } else { vec![w / n as f32; n] };
+        let mut widths: Vec<f32> = if self.fit {
+            // Share the padding, not the text width. Proportional compression
+            // used to take the most space from the longest label.
+            let adjust = (w - total) / n as f32;
+            natural.iter().map(|x| {
+                if padding * k + adjust >= 0. { x + adjust } else { x * w / total }
+            }).collect()
+        } else {
+            vec![w / n as f32; n]
+        };
         if widths.is_empty() {
             widths.push(w);
         }
@@ -242,9 +250,9 @@ impl Widget for Segmented<'_> {
         };
         let thumb = thumb_rect(ui.ctx, vec2(ox + d.pos.value, y), &f);
         let lift = f.lift.clamp(0.0, 1.0);
-        let knob =
-            self.knob.unwrap_or_else(|| Color::WHITE.lerp(Color::gray(0.42), ui.surface.darkness()));
-        let track_c = self.track.unwrap_or(ui.surface.fill_color());
+        let dark = ui.surface.darkness();
+        let knob = self.knob.unwrap_or(Color::WHITE);
+        let track_c = self.track.unwrap_or_else(|| ui.surface.fill_color().fade(0.72));
         let text_c = Color::BLACK.lerp(Color::WHITE, ui.surface.darkness());
         let quiet_c = ui.surface.secondary_color().fade(0.78);
         // The face is painted as a separate platter below the labels, so the
@@ -264,6 +272,13 @@ impl Widget for Segmented<'_> {
         glass.material.saturation = 1.0;
         glass.material.light_range.0 = 0.0;
         glass.material.dark_range.0 = 0.0;
+        if self.knob.is_none() {
+            // Catch the light at the rim without washing out the label or the artwork.
+            glass.material.rim_width *= 1.2;
+            glass.material.rim_base += 0.09;
+            glass.material.inner_glow += 0.055;
+            glass.material.saturation = 1.12;
+        }
         let grow = 1.0 + 0.15 * lift;
         // How much of the platter stays under the lifted lens.
         let clear = lerp(0.68, 0.92, ui.ctx.theme.tint_above_default());
@@ -283,7 +298,19 @@ impl Widget for Segmented<'_> {
                 }
             }
         });
-        p.fill(thumb, Corner::Capsule, knob.fade(lerp(1.0, clear, lift)));
+        let opacity = lerp(1.0, clear, lift);
+        if self.knob.is_some() {
+            p.fill(thumb, Corner::Capsule, knob.fade(opacity));
+        } else {
+            // One translucent surface, with a brighter upper edge as the lens lifts.
+            p.gradient(
+                thumb,
+                Corner::Capsule,
+                Color::white(lerp(0.78, 0.27, dark) * opacity + 0.04 * lift),
+                Color::white(lerp(0.42, 0.09, dark) * opacity),
+                vec2(0., 1.),
+            );
+        }
         let inside = p.add_mask(thumb, Corner::Capsule, false, Feather::default());
         p.with_mask(inside, |p| {
             for (i, c) in cells.iter().enumerate() {

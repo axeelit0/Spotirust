@@ -20,13 +20,19 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
 }
 
 @fragment
+fn restore(in: VOut) -> @location(0) vec4f {
+    return textureLoad(src, vec2i(in.pos.xy), 0);
+}
+
+// Fixed texel offsets keep the same five taps at every mip without
+// computing normalized coordinates for each neighbouring sample.
+@fragment
 fn fs(in: VOut) -> @location(0) vec4f {
-    let px = 1.0 / vec2f(textureDimensions(src));
     var c = textureSampleLevel(src, s, in.uv, 0.0) * 4.0;
-    c += textureSampleLevel(src, s, in.uv + px * vec2f(-1.0, -1.0), 0.0);
-    c += textureSampleLevel(src, s, in.uv + px * vec2f(1.0, -1.0), 0.0);
-    c += textureSampleLevel(src, s, in.uv + px * vec2f(-1.0, 1.0), 0.0);
-    c += textureSampleLevel(src, s, in.uv + px * vec2f(1.0, 1.0), 0.0);
+    c += textureSampleLevel(src, s, in.uv, 0.0, vec2i(-1, -1));
+    c += textureSampleLevel(src, s, in.uv, 0.0, vec2i(1, -1));
+    c += textureSampleLevel(src, s, in.uv, 0.0, vec2i(-1, 1));
+    c += textureSampleLevel(src, s, in.uv, 0.0, vec2i(1, 1));
     return c / 8.0;
 }
 

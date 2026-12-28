@@ -1,7 +1,7 @@
 //! Glass panels and plain regions placed at a fixed rectangle.
 
 use crate::context::{Context, Id, Order, Sense};
-use crate::geometry::Rect;
+use crate::geometry::{Rect, smoothstep};
 use crate::material::{Corner, Glass, Material};
 use crate::ui::Ui;
 
@@ -15,6 +15,9 @@ pub struct Panel {
     adaptive: bool,
     presence: f32,
     order: Order,
+    origin: Option<Rect>,
+    adjustable: bool,
+    keep_frost: bool,
 }
 
 impl Panel {
@@ -29,6 +32,9 @@ impl Panel {
             adaptive: false,
             presence: 1.0,
             order: Order::Bar,
+            origin: None,
+            adjustable: false,
+            keep_frost: false,
         }
     }
     /// Sets the corners. The default is a radius of 28.
@@ -64,18 +70,44 @@ impl Panel {
         self
     }
 
+    /// Apply control transparency, optionally preserving the backdrop blur.
+    pub fn adjustable(mut self, keep_frost: bool) -> Self {
+        self.adjustable = true;
+        self.keep_frost = keep_frost;
+        self
+    }
+
+    /// Expand the glass from the trigger as presence rises, then reveal its contents.
+    pub fn reveal_from(mut self, trigger: Rect) -> Self {
+        self.origin = Some(trigger);
+        self
+    }
+
     /// Shows the panel with the content drawn by `f`.
     pub fn show<R>(mut self, ctx: &mut Context, f: impl FnOnce(&mut Ui) -> R) -> R {
         self.rect = self.rect.snap(ctx.pixels_per_point);
         let layer = ctx.layer(self.id, self.order);
         ctx.interact(self.id.with("block"), self.rect, Rect::EVERYTHING, layer, Sense::Hover);
         let m = self.material.unwrap_or(ctx.theme.thick);
-        let mut g = Glass::new(self.rect, self.corner, m).presence(self.presence);
+        let mut shape = self.rect;
+        let mut content = self.presence;
+        if let Some(origin) = self.origin.filter(|_| !ctx.theme.reduce_motion && self.presence < 1.) {
+            shape = origin.lerp(&self.rect, self.presence);
+            content = smoothstep(0.28, 0.96, self.presence);
+        }
+        let alpha = if self.origin.is_some() { smoothstep(0., 0.32, self.presence) } else { self.presence };
+        let mut g = Glass::new(shape, self.corner, m).presence(alpha);
         let a = ctx.prepare_glass(self.id, &mut g, self.adaptive);
-        ctx.painter(layer, Rect::EVERYTHING).glass(&g);
-        let mut ui = Ui::new(ctx, layer, self.id, self.rect.shrink(self.pad));
+        let mut painter = ctx.painter(layer, Rect::EVERYTHING);
+        if self.adjustable { painter.control_glass(&g, self.keep_frost); } else { painter.glass(&g); }
+        // Keep the final layout width throughout so labels never wrap mid-flight.
+        let layout = self.rect.translate(shape.center() - self.rect.center());
+        let mut ui = Ui::new(ctx, layer, self.id, layout.shrink(self.pad));
+        if self.origin.is_some() && self.presence < 1. {
+            ui.clip = ui.clip.intersect(shape.shrink(1.));
+        }
         ui.surface = a.surface();
-        ui.opacity = self.presence;
+        ui.opacity = content;
         f(&mut ui)
     }
 }

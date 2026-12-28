@@ -1264,6 +1264,7 @@ fn history() -> impl Iterator<Item = (&'static str, &'static str)> {
     local.strip_prefix("# Spotirust ").unwrap_or_default()
         .split("\n# Spotirust ")
         .filter_map(|s| s.split_once('\n'))
+        .filter(|(_, body)| !body.trim_start().starts_with("<!-- internal -->"))
         .map(|(v, body)| (v.trim(), body))
 }
 
@@ -1309,9 +1310,8 @@ impl News {
     // Choosing a skin already writes interface.json, even before sign-in.
     pub fn welcome(dir: PathBuf) -> Option<Self> {
         let fresh = !dir.join("last-version").exists();
-        let title = include_str!("../../../RELEASE_NOTES.md").lines().next();
-        let notes = title == Some(concat!("# Spotirust ", env!("CARGO_PKG_VERSION")));
-        if !fresh && !(notes && pending_news(&dir, CURRENT_VERSION)) {
+        let latest = history().next()?.0;
+        if !fresh && !pending_news(&dir, latest) {
             return None;
         }
         Some(Self {
@@ -1470,6 +1470,51 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    #[ignore = "requires packaged Windows release and previous portable"]
+    fn packaged_upgrade_stages_and_rolls_back_on_failed_restart() {
+        let packages = PathBuf::from(std::env::var_os("SPOTIRUST_TEST_PACKAGES").unwrap());
+        let previous = PathBuf::from(std::env::var_os("SPOTIRUST_TEST_PREVIOUS").unwrap());
+        let name = asset_name(CURRENT_VERSION);
+        let file = packages.join(&name);
+        let release = ReleaseJson {
+            tag_name: format!("v{CURRENT_VERSION}"), draft: false, prerelease: false,
+            assets: vec![AssetJson {
+                name: name.clone(), size: file.metadata().unwrap().len(),
+                browser_download_url: format!("{DOWNLOAD_ROOT}/v{CURRENT_VERSION}/{name}"),
+            }],
+        };
+        let version = stable_version(&release).unwrap();
+        assert!(version_newer(&version, "0.2.12"));
+        let asset = release_asset(&release, &name, MAX_UPDATE_BYTES).unwrap();
+        let sums = fs::read_to_string(packages.join("SHA256SUMS.txt")).unwrap();
+        let sha256 = checksum_from_sums(&sums, &name).unwrap();
+        let r = UpdateRelease {
+            version, asset: name, url: asset.browser_download_url.clone(), size: asset.size, sha256,
+        };
+        let dir = std::env::temp_dir().join(format!("spotirust-upgrade-{}", unique_suffix()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("Spotirust.exe");
+        fs::copy(&previous, &target).unwrap();
+        let part = dir.join("download.part");
+        assert_eq!(fs::copy(&file, &part).unwrap(), r.size);
+        let digest = |path: &Path| ring::digest::digest(&ring::digest::SHA256, &fs::read(path).unwrap());
+        let hash: String = digest(&part).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hash, r.sha256);
+        let (stage, _, _) = finalize_update(&r, &part).unwrap();
+        assert_eq!(digest(&stage).as_ref(), digest(&file).as_ref());
+        let mut update = StagedUpdate {
+            install: StagedInstall::ReplaceExe {
+                stage, target: target.clone(), spawn: dir.join("absent.exe"), user_desktop: false,
+            },
+            cleanup: true,
+        };
+        assert!(update.install().unwrap_err().starts_with("launch updated version:"));
+        assert_eq!(digest(&target).as_ref(), digest(&previous).as_ref());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn welcome_after_skin_selection_is_separate_from_upgrade_notes() {
         let dir = std::env::temp_dir().join(format!("spotirust-news-{}", unique_suffix()));
         assert_eq!(include_str!("../../../RELEASE_NOTES.md").lines().next(),
@@ -1501,9 +1546,14 @@ mod tests {
         assert!(!pending_news(&dir, "0.1.4"));
         remember_version(&dir, "0.2.11");
         assert!(!News::welcome(dir.clone()).unwrap().welcome);
+        remember_version(&dir, "0.2.12");
+        assert!(!News::welcome(dir.clone()).unwrap().welcome);
+        remember_version(&dir, CURRENT_VERSION);
+        assert!(News::welcome(dir.clone()).is_none());
         fs::remove_dir_all(dir).unwrap();
         let releases: Vec<_> = history().collect();
-        assert_eq!(releases[0].0, CURRENT_VERSION);
+        let public = releases.iter().map(|r| r.0).collect::<Vec<_>>();
+        assert!(public.windows(2).any(|p| p == ["0.3.0", "0.2.12"]));
         assert!(releases.iter().all(|(_, body)| highlights(body).next().is_some()));
         assert!(releases.windows(2).all(|p| version_newer(p[0].0, p[1].0)));
         assert_eq!(releases.last().unwrap().0, "0.1.0");
