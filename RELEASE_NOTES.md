@@ -1,3 +1,9 @@
+# Spotirust 0.3.1
+
+## What’s new
+
+- Spotirust can now check for updates even when GitHub’s API rate limit is reached.
+
 # Spotirust 0.3.0
 
 ## What’s new

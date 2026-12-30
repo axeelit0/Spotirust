@@ -131,18 +131,54 @@ fn release_asset<'a>(release: &'a ReleaseJson, name: &str, max: u64) -> Result<&
     Ok(asset)
 }
 
+fn release_from_page(url: &str) -> Result<ReleaseJson, String> {
+    let tag = url.strip_prefix("https://github.com/axeelit0/Spotirust/releases/tag/")
+        .ok_or("Unexpected latest release URL")?;
+    let release = ReleaseJson {
+        tag_name: tag.into(),
+        draft: false,
+        prerelease: false,
+        assets: Vec::new(),
+    };
+    stable_version(&release).ok_or("Unexpected latest release tag")?;
+    Ok(release)
+}
+
+// GitHub's public latest redirect selects the stable release without using the API quota.
+fn public_latest(client: &reqwest::blocking::Client, current: &str) -> Result<ReleaseJson, String> {
+    let head = |url: &str| client.head(url).header("Cache-Control", "no-cache")
+        .send().and_then(|r| r.error_for_status())
+        .map_err(|e| format!("update check: {}", e.without_url()));
+    let page = head("https://github.com/axeelit0/Spotirust/releases/latest")?;
+    let mut release = release_from_page(page.url().as_str())?;
+    let version = &release.tag_name[1..];
+    if version_newer(version, current) {
+        for name in [asset_name(version), "SHA256SUMS.txt".into()] {
+            let browser_download_url = format!("{DOWNLOAD_ROOT}/{}/{name}", release.tag_name);
+            let response = head(&browser_download_url)?;
+            // HEAD has no body, so read the declared GET length directly.
+            let size = response.headers().get("content-length")
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .ok_or("Missing release asset size")?;
+            release.assets.push(AssetJson { name, browser_download_url, size });
+        }
+    }
+    Ok(release)
+}
+
 fn fetch_latest() -> Result<Option<UpdateRelease>, String> {
     let client = http_client(18)?;
-    let release: ReleaseJson = client
+    let response = client
         .get(RELEASES_API)
         .header("Accept", "application/vnd.github+json")
         .header("Cache-Control", "no-cache")
         .send()
-        .map_err(|e| format!("update check: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("update check: {e}"))?
-        .json()
         .map_err(|e| format!("update check: {e}"))?;
+    let release: ReleaseJson = match response.status().as_u16() {
+        403 | 429 => public_latest(&client, CURRENT_VERSION)?,
+        _ => response.error_for_status().and_then(|r| r.json())
+            .map_err(|e| format!("update check: {e}"))?,
+    };
     let Some(version) = stable_version(&release) else { return Ok(None) };
     if !version_newer(&version, CURRENT_VERSION) {
         return Ok(None);
@@ -1444,6 +1480,27 @@ impl News {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_redirect_requires_our_stable_tag() {
+        let url = "https://github.com/axeelit0/Spotirust/releases/tag/v0.3.0";
+        assert_eq!(release_from_page(url).unwrap().tag_name, "v0.3.0");
+        assert!(release_from_page(&url.replace("axeelit0", "other")).is_err());
+        for suffix in ["-beta", "/extra", "?query", "#fragment"] {
+            assert!(release_from_page(&format!("{url}{suffix}")).is_err());
+        }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires public GitHub access"]
+    fn public_release_headers() {
+        let client = http_client(18).unwrap();
+        let release = public_latest(&client, "0.0.0").unwrap();
+        let version = stable_version(&release).unwrap();
+        release_asset(&release, &asset_name(&version), MAX_UPDATE_BYTES).unwrap();
+        release_asset(&release, "SHA256SUMS.txt", 64 * 1024).unwrap();
+    }
 
     #[test]
     fn updates_only_accept_stable_assets_from_our_repository() {

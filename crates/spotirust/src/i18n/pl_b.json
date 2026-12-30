@@ -1,4 +1,5 @@
 {
+ "Spotirust can now check for updates even when GitHub’s API rate limit is reached.": "Spotirust może teraz sprawdzać aktualizacje nawet po osiągnięciu limitu zapytań do API GitHub.",
  "AutoMix now favors beat sync, keeps pitch steady and blends melodies longer when tempos differ.": "AutoMix preferuje synchronizację rytmu, zachowuje wysokość dźwięku i dłużej nakłada melodie przy różnych tempach.",
  "Home and Your Library show saved previews while they refresh. Cached tracks use less memory during playback.": "Strona główna i biblioteka pokazują zapisane podglądy podczas odświeżania. Odtwarzanie utworów z pamięci podręcznej zużywa mniej pamięci.",
  "Glass effects and cover art take less work to draw. Menus open from their buttons and respect your transparency settings.": "Efekty szkła i okładki mniej obciążają grafikę. Menu rozwijają się z przycisków i uwzględniają ustawienia przezroczystości.",

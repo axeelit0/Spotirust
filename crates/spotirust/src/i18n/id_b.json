@@ -1,4 +1,5 @@
 {
+ "Spotirust can now check for updates even when GitHub’s API rate limit is reached.": "Spotirust kini dapat memeriksa pembaruan meski batas permintaan API GitHub telah tercapai.",
  "AutoMix now favors beat sync, keeps pitch steady and blends melodies longer when tempos differ.": "AutoMix mengutamakan sinkronisasi ketukan, menjaga tinggi nada, dan memadukan melodi lebih lama saat tempo berbeda.",
  "Home and Your Library show saved previews while they refresh. Cached tracks use less memory during playback.": "Beranda dan Koleksi Kamu menampilkan pratinjau tersimpan saat diperbarui. Pemutaran lagu dari cache memakai lebih sedikit memori.",
  "Glass effects and cover art take less work to draw. Menus open from their buttons and respect your transparency settings.": "Efek kaca dan sampul lebih ringan untuk ditampilkan. Menu terbuka dari tombolnya dan mengikuti pengaturan transparansi.",
